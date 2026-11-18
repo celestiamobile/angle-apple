@@ -1,3 +1,32 @@
+## Metal EGL colorspaces and HDR
+
+`angle.metal-colorspace.patch` adds `EGL_KHR_gl_colorspace`,
+`EGL_EXT_pixel_format_float`, Display P3/linear Display P3, and linear scRGB
+support to the Metal backend. The Apple builds require iOS 16+ / macOS 13+.
+Linear scRGB/EDR is not advertised on tvOS, where the layer EDR API is unavailable.
+
+For HDR, choose an RGBA16F window config using
+`EGL_COLOR_COMPONENT_TYPE_EXT = EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT` and
+16-bit red, green, blue, and alpha sizes. Create the window surface with:
+
+```c
+EGLint attributes[] = {
+    EGL_GL_COLORSPACE, EGL_GL_COLORSPACE_SCRGB_LINEAR_EXT,
+    EGL_NONE
+};
+```
+
+ANGLE selects `RGBA16Float`, extended-linear sRGB, and enables the Metal layer's
+`wantsExtendedDynamicRangeContent`. A fixed-point scRGB config is rejected with
+`EGL_BAD_MATCH`. Explicit sRGB/P3 surfaces use sRGB Metal formats; shaders must not
+also encode their linear output. Omitting the colorspace attribute preserves the
+legacy layer colorspace and EDR policy.
+
+HDR shaders should output linear RGB, retaining values above 1.0; this is not
+PQ/HLG output or HDR mastering-metadata support. Apple controls physical display
+luminance. `UIScreen.currentEDRHeadroom` is a ratio to SDR white, not nits.
+The AsyncGL repository includes an iOS-device HDR sample using this path.
+
 # Introduction 
 TODO: Give a short introduction of your project. Let this section explain the objectives or the motivation behind this project. 
 

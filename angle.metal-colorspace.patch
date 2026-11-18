@@ -1,0 +1,147 @@
+diff --git a/src/libANGLE/renderer/metal/DisplayMtl.mm b/src/libANGLE/renderer/metal/DisplayMtl.mm
+--- a/src/libANGLE/renderer/metal/DisplayMtl.mm
++++ b/src/libANGLE/renderer/metal/DisplayMtl.mm
+@@ -471,6 +471,13 @@
+     outExtensions->displaySemaphoreShareGroup = true;
+     outExtensions->mtlTextureClientBuffer     = true;
+     outExtensions->waitUntilWorkScheduled     = true;
++    outExtensions->glColorspace               = true;
++    outExtensions->glColorspaceDisplayP3       = true;
++    outExtensions->glColorspaceDisplayP3Linear = true;
++    outExtensions->pixelFormatFloat           = true;
++#if TARGET_OS_OSX || TARGET_OS_MACCATALYST || (TARGET_OS_IOS && !TARGET_OS_TV)
++    outExtensions->glColorspaceScrgbLinear = true;
++#endif
+ 
+     if (mFeatures.hasEvents.enabled)
+     {
+@@ -590,6 +597,15 @@
+ 
+     constexpr int samplesSupported[] = {0, 4};
+ 
++    auto addConfig = [&configs](egl::Config config) {
++        configs.add(config);
++        config.renderTargetFormat = GL_RGBA16F;
++        config.colorComponentType = EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT;
++        config.redSize = config.greenSize = config.blueSize = config.alphaSize = 16;
++        config.bufferSize = 64;
++        configs.add(config);
++    };
++
+     for (int samples : samplesSupported)
+     {
+         config.samples       = samples;
+@@ -607,31 +623,31 @@
+         config.stencilSize        = 8;
+         config.depthStencilFormat = GL_DEPTH24_STENCIL8;
+ 
+-        configs.add(config);
++        addConfig(config);
+ 
+         // With D
+         config.depthSize          = 24;
+         config.stencilSize        = 0;
+         config.depthStencilFormat = GL_DEPTH_COMPONENT24;
+-        configs.add(config);
++        addConfig(config);
+ 
+         // With S
+         config.depthSize          = 0;
+         config.stencilSize        = 8;
+         config.depthStencilFormat = GL_STENCIL_INDEX8;
+-        configs.add(config);
++        addConfig(config);
+ 
+         // No DS
+         config.depthSize          = 0;
+         config.stencilSize        = 0;
+         config.depthStencilFormat = GL_NONE;
+-        configs.add(config);
++        addConfig(config);
+ 
+         // Tests like dEQP-GLES2.functional.depth_range.* assume EGL_DEPTH_SIZE is properly set even
+         // if renderConfig attributes are set to glu::RenderConfig::DONT_CARE
+         config.depthSize   = GetDepthSize(config.depthStencilFormat);
+         config.stencilSize = GetStencilSize(config.depthStencilFormat);
+-        configs.add(config);
++        addConfig(config);
+     }
+ 
+     return configs;
+diff --git a/src/libANGLE/renderer/metal/SurfaceMtl.mm b/src/libANGLE/renderer/metal/SurfaceMtl.mm
+--- a/src/libANGLE/renderer/metal/SurfaceMtl.mm
++++ b/src/libANGLE/renderer/metal/SurfaceMtl.mm
+@@ -85,6 +85,16 @@
+     mRobustResourceInit =
+         attribs.get(EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE, EGL_FALSE) == EGL_TRUE;
+     mColorFormat = display->getPixelFormat(angle::FormatID::B8G8R8A8_UNORM);
++    const EGLenum colorspace = attribs.getAsInt(EGL_GL_COLORSPACE, EGL_GL_COLORSPACE_LINEAR);
++    if (state.config->renderTargetFormat == GL_RGBA16F)
++    {
++        mColorFormat = display->getPixelFormat(angle::FormatID::R16G16B16A16_FLOAT);
++    }
++    else if (colorspace == EGL_GL_COLORSPACE_SRGB ||
++             colorspace == EGL_GL_COLORSPACE_DISPLAY_P3_EXT)
++    {
++        mColorFormat = display->getPixelFormat(angle::FormatID::B8G8R8A8_UNORM_SRGB);
++    }
+ 
+     mSamples = state.config->samples;
+ 
+@@ -139,6 +149,13 @@
+ 
+ egl::Error SurfaceMtl::initialize(const egl::ThreadSafeDisplay *display)
+ {
++    if (mState.attributes.get(EGL_GL_COLORSPACE, EGL_GL_COLORSPACE_LINEAR) ==
++            EGL_GL_COLORSPACE_SCRGB_LINEAR_EXT &&
++        (mState.config->colorComponentType != EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT ||
++         mColorFormat.actualAngleFormat().componentType != GL_FLOAT))
++    {
++        return egl::Error(EGL_BAD_MATCH, "Linear scRGB requires a floating-point config.");
++    }
+     return egl::NoError();
+ }
+ 
+@@ -450,6 +467,42 @@
+         mMetalLayer.get().device          = metalDevice;
+         mMetalLayer.get().pixelFormat     = mColorFormat.metalFormat;
+         mMetalLayer.get().framebufferOnly = NO;  // Support blitting and glReadPixels
++        if (mState.attributes.contains(EGL_GL_COLORSPACE))
++        {
++            const EGLenum colorspace = mState.attributes.getAsInt(EGL_GL_COLORSPACE);
++            CFStringRef name = nullptr;
++            switch (colorspace)
++            {
++                case EGL_GL_COLORSPACE_LINEAR:
++                    name = kCGColorSpaceLinearSRGB;
++                    break;
++                case EGL_GL_COLORSPACE_SRGB:
++                    name = kCGColorSpaceSRGB;
++                    break;
++                case EGL_GL_COLORSPACE_DISPLAY_P3_EXT:
++                    name = kCGColorSpaceDisplayP3;
++                    break;
++                case EGL_GL_COLORSPACE_DISPLAY_P3_LINEAR_EXT:
++                    name = kCGColorSpaceLinearDisplayP3;
++                    break;
++                case EGL_GL_COLORSPACE_SCRGB_LINEAR_EXT:
++                    name = kCGColorSpaceExtendedLinearSRGB;
++                    break;
++                default:
++                    return egl::Error(EGL_BAD_ATTRIBUTE, "Unsupported Metal colorspace.");
++            }
++            CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(name);
++            if (!colorSpace)
++            {
++                return egl::Error(EGL_BAD_ALLOC, "Could not create Metal layer colorspace.");
++            }
++            mMetalLayer.get().colorspace = colorSpace;
++            CGColorSpaceRelease(colorSpace);
++#if TARGET_OS_OSX || TARGET_OS_MACCATALYST || (TARGET_OS_IOS && !TARGET_OS_TV)
++            mMetalLayer.get().wantsExtendedDynamicRangeContent =
++                colorspace == EGL_GL_COLORSPACE_SCRGB_LINEAR_EXT;
++#endif
++        }
+ 
+ #if TARGET_OS_OSX || TARGET_OS_MACCATALYST
+         // Autoresize with parent layer.

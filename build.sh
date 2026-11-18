@@ -76,6 +76,10 @@ echo "Apply Metal sRGB write control"
 git apply ../angle.srgb-write-control.patch --ignore-whitespace --whitespace=nowarn
 check_success
 
+echo "Apply Metal EGL colorspace and floating-point surface support"
+git apply ../angle.metal-colorspace.patch --ignore-whitespace --whitespace=nowarn
+check_success
+
 cd build
 echo "Apply Apple chromium build patch"
 git apply ../../chromium.build.apple.patch --ignore-whitespace --whitespace=nowarn
