@@ -190,14 +190,13 @@ diff --git a/src/tests/angle_end2end_tests_expectations.txt b/src/tests/angle_en
 index a5d5371b2a..7c56178f00 100644
 --- a/src/tests/angle_end2end_tests_expectations.txt
 +++ b/src/tests/angle_end2end_tests_expectations.txt
-@@ -2542,6 +2542,8 @@
+@@ -2674,5 +2674,7 @@
  // 383356846 ubyte index formats are not fully supported yet.
  383356846 WGPU : LineLoopTest.*UShort* = SKIP
  383356846 WGPU : LineLoopTest.*BufferBlend* = SKIP
 +// The WebGPU backend does not support depth ranges with near > far yet.
 +0 WGPU : ViewportTest.ReversedDepthRangeAfterViewportAndFramebufferChanges/* = SKIP
  
- 42266907 WGPU : AddMockTextureNoRenderTargetTest.NoProgramOutputWorkaround/* = SKIP
  42266907 WGPU : AttributeLayoutBufferIndexed.Test/* = SKIP
 diff --git a/src/tests/gl_tests/LineLoopTest.cpp b/src/tests/gl_tests/LineLoopTest.cpp
 index e71d77cbf8..a3f9ad263c 100644

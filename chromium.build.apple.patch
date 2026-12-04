@@ -1,8 +1,8 @@
 diff --git a/config/BUILDCONFIG.gn b/config/BUILDCONFIG.gn
-index 538bb3d72..471cb6104 100644
+index 7e5ebec41..586d0dc6d 100644
 --- a/config/BUILDCONFIG.gn
 +++ b/config/BUILDCONFIG.gn
-@@ -631,7 +631,7 @@ foreach(_target_type,
+@@ -644,7 +644,7 @@ foreach(_target_type,
  
        if (use_libcxx_modules) {
          # Add a dependency needed for Clang modules builds.
@@ -11,7 +11,7 @@ index 538bb3d72..471cb6104 100644
        }
  
        # Consumed by the unsafe-buffers plugin during compile.
-@@ -767,7 +767,7 @@ foreach(_target_type,
+@@ -785,7 +785,7 @@ foreach(_target_type,
  
        if (use_libcxx_modules) {
          # Add a dependency needed for Clang modules builds.
@@ -21,19 +21,19 @@ index 538bb3d72..471cb6104 100644
  
        # On Android, write shared library output file to metadata. We will use
 diff --git a/config/compiler/BUILD.gn b/config/compiler/BUILD.gn
-index 652107318..ca049b63b 100644
+index 91780b489..6460b2454 100644
 --- a/config/compiler/BUILD.gn
 +++ b/config/compiler/BUILD.gn
-@@ -590,7 +590,7 @@ config("compiler") {
+@@ -593,7 +593,7 @@ config("compiler") {
+     # Flags for diagnostics.
      cflags += [ "-fcolor-diagnostics" ]
      if (!is_wasm) {
-       if (!is_win) {
--        cflags += [ "-fdiagnostics-show-inlining-chain" ]
-+        # cflags += [ "-fdiagnostics-show-inlining-chain" ]
-       } else {
-         # Combine after https://github.com/llvm/llvm-project/pull/192241
-         cflags += [ "/clang:-fdiagnostics-show-inlining-chain" ]
-@@ -626,13 +626,6 @@ config("compiler") {
+-      cflags += [ "-fdiagnostics-show-inlining-chain" ]
++      # cflags += [ "-fdiagnostics-show-inlining-chain" ]
+     }
+     if (diagnostics_print_source_range_info && !is_win) {
+       cflags += [ "-fdiagnostics-print-source-range-info" ]
+@@ -625,13 +625,6 @@ config("compiler") {
        ]
      }
  
@@ -47,7 +47,14 @@ index 652107318..ca049b63b 100644
      # TODO(hans): Remove this once Clang generates better optimized debug info
      # by default. https://crbug.com/765793
      cflags += [
-@@ -1598,7 +1591,7 @@ ubsan_hardening("c_array_bounds") {
+@@ -680,5 +673,5 @@ config("compiler") {
+     # TODO(crbug.com/587906184): Remove once issues are resolved.
+-    if (!is_wasm) {
++    if (!is_wasm && !is_apple) {
+       if (is_win) {
+         cflags += [ "/clang:-fno-module-local-hints" ]
+       } else {
+@@ -1643,7 +1636,7 @@ ubsan_hardening("c_array_bounds") {
    # the related warning about "unsafe-buffer-usage-in-static-sized-array",
    # since we know that the array bounds sanitizing will catch any out-of-
    # bounds accesses.
@@ -56,7 +63,7 @@ index 652107318..ca049b63b 100644
  }
  
  # Enable UBSan subset to ensure we always hit `return` statement in non-void
-@@ -1922,7 +1915,7 @@ config("default_warnings") {
+@@ -1979,7 +1972,7 @@ config("default_warnings") {
        "-Wno-psabi",
      ]
  
@@ -65,20 +72,23 @@ index 652107318..ca049b63b 100644
        cflags += [
          # TODO(crbug.com/526996813): Figure out what to do about this.
          "-Wno-stringop-overread",
-@@ -1961,7 +1954,7 @@ config("default_warnings") {
+@@ -2017,9 +2010,9 @@ config("default_warnings") {
          "-Wno-uninitialized-const-pointer",
  
          # TODO(crbug.com/495753203): Fix and re-enable.
 -        "-Wno-unused-but-set-global",
 +        # "-Wno-unused-but-set-global",
+ 
+         # TODO(crbug.com/587465567): Clean up violations and remove.
+-        "-Wno-unsequenced-volatile",
++        # "-Wno-unsequenced-volatile",
        ]
      }
- 
 diff --git a/config/ios/BUILD.gn b/config/ios/BUILD.gn
-index cc73cb5f1..b74967242 100644
+index bfa26abe1..a816dd571 100644
 --- a/config/ios/BUILD.gn
 +++ b/config/ios/BUILD.gn
-@@ -334,6 +334,14 @@ group("xctest") {
+@@ -385,6 +385,14 @@ group("xctest") {
  _xctrunner_path =
      "$ios_sdk_platform_path/Developer/Library/Xcode/Agents/XCTRunner.app"
  
@@ -93,7 +103,7 @@ index cc73cb5f1..b74967242 100644
  # When building with RBE, $ios_sdk_platform_path corresponds to a symlink
  # below $root_build_dir that points to the real SDK to use. Because the files
  # are below $root_build_dir, it is not possible to list them as a target input
-@@ -347,15 +355,24 @@ _xctrunner_path =
+@@ -398,15 +406,24 @@ _xctrunner_path =
  # To workaround this, add a target that pretends to create those files
  # (but does nothing). See https://crbug.com/1061487 for why this is needed.
  if (ios_use_xcode_symlinks) {
@@ -122,7 +132,7 @@ index cc73cb5f1..b74967242 100644
  }
  
  # When creating the test runner for an XCUITest, the arm64e slice of the binary
-@@ -364,7 +381,7 @@ if (ios_use_xcode_symlinks) {
+@@ -415,7 +432,7 @@ if (ios_use_xcode_symlinks) {
  action("xctest_runner_without_arm64e") {
    testonly = true
    script = "//build/config/ios/strip_arm64e.py"
@@ -132,10 +142,10 @@ index cc73cb5f1..b74967242 100644
    args = [
      "--output",
 diff --git a/config/ios/rules.gni b/config/ios/rules.gni
-index 26aab7450..668e6927c 100644
+index 772d37886..abb2feda2 100644
 --- a/config/ios/rules.gni
 +++ b/config/ios/rules.gni
-@@ -1401,9 +1401,13 @@ template("ios_xcuitest_test_runner_bundle") {
+@@ -1462,9 +1462,13 @@ template("ios_xcuitest_test_runner_bundle") {
      testonly = true
      script = "//build/apple/plist_util.py"
  
@@ -151,7 +161,7 @@ index 26aab7450..668e6927c 100644
        # NOTE: The XCTRunnerAddition+Info.plist must come after the Info.plist
        # because it overrides the values under "CFBundleIdentifier" and
        # "CFBundleName".
-@@ -1448,7 +1452,11 @@ template("ios_xcuitest_test_runner_bundle") {
+@@ -1510,7 +1514,11 @@ template("ios_xcuitest_test_runner_bundle") {
      testonly = true
      visibility = [ ":$_target_name" ]
  
@@ -165,10 +175,10 @@ index 26aab7450..668e6927c 100644
      outputs = [ "{{bundle_contents_dir}}/PkgInfo" ]
  
 diff --git a/config/sanitizers/sanitizers.gni b/config/sanitizers/sanitizers.gni
-index aaee2ad65..30c04b39d 100644
+index 602b0dc5c..5525a92e6 100644
 --- a/config/sanitizers/sanitizers.gni
 +++ b/config/sanitizers/sanitizers.gni
-@@ -541,15 +541,15 @@ template("ubsan_hardening") {
+@@ -522,15 +522,15 @@ template("ubsan_hardening") {
  
      if (_condition) {
        cflags = [
@@ -188,10 +198,10 @@ index aaee2ad65..30c04b39d 100644
        if (defined(invoker.cflags)) {
          cflags += invoker.cflags
 diff --git a/toolchain/apple/toolchain.gni b/toolchain/apple/toolchain.gni
-index 4baa5be40..7857694d9 100644
+index c80a644d1..7044f57cc 100644
 --- a/toolchain/apple/toolchain.gni
 +++ b/toolchain/apple/toolchain.gni
-@@ -217,7 +217,7 @@ template("single_apple_toolchain") {
+@@ -222,7 +222,7 @@ template("single_apple_toolchain") {
      linker_driver_args = "-Wcrl,driver,$ld"
  
      # Specify an explicit path for the strip binary.
@@ -200,7 +210,7 @@ index 4baa5be40..7857694d9 100644
      _installnametoolpath = "${prefix}llvm-install-name-tool"
      linker_driver_args += " -Wcrl,strippath,${_strippath} -Wcrl,installnametoolpath,${_installnametoolpath}"
      _enable_dsyms = enable_dsyms
-@@ -579,10 +579,10 @@ template("single_apple_toolchain") {
+@@ -599,10 +599,10 @@ template("single_apple_toolchain") {
      }
  
      tool("alink") {
@@ -214,7 +224,7 @@ index 4baa5be40..7857694d9 100644
          script = rebase_path("//build/toolchain/apple/filter_libtool.py",
                               root_build_dir)
  
-@@ -595,8 +595,11 @@ template("single_apple_toolchain") {
+@@ -615,8 +615,11 @@ template("single_apple_toolchain") {
          command = "rm -f {{output}} && if [ -s \"$rspfile\" ]; then TOOL_VERSION=${tool_versions.filter_libtool} $python_path $script $libtool -static -D {{arflags}} -o {{output}} @$rspfile; else printf '!<arch>\n' > {{output}}; fi"
          description = "LIBTOOL-STATIC {{output}}"
        } else {
@@ -229,7 +239,7 @@ index 4baa5be40..7857694d9 100644
          # Remove the output file first so that ar doesn't try to modify the
          # existing file.
 diff --git a/toolchain/mac/BUILD.gn b/toolchain/mac/BUILD.gn
-index 8a6085bd3..100fb0edc 100644
+index 44b491a53..39d7eb5c0 100644
 --- a/toolchain/mac/BUILD.gn
 +++ b/toolchain/mac/BUILD.gn
 @@ -22,8 +22,11 @@ template("mac_toolchain") {

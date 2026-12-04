@@ -24,7 +24,7 @@ check_success
 
 cd angle
 
-git checkout chromium/8127
+git checkout chromium/8195
 check_success
 
 python3 scripts/bootstrap.py
@@ -74,6 +74,10 @@ check_success
 
 echo "Apply Metal sRGB write control"
 git apply ../angle.srgb-write-control.patch --ignore-whitespace --whitespace=nowarn
+check_success
+
+echo "Apply Metal shadow reference clamp"
+git apply ../angle.shadow-reference-clamp.patch --ignore-whitespace --whitespace=nowarn
 check_success
 
 cd build
