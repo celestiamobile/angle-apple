@@ -1,0 +1,432 @@
+diff --git a/include/GLSLANG/ShaderLang.h b/include/GLSLANG/ShaderLang.h
+index 098cb50..77898d1 100644
+--- a/include/GLSLANG/ShaderLang.h
++++ b/include/GLSLANG/ShaderLang.h
+@@ -26,7 +26,7 @@
+ 
+ // Version number for shader translation API.
+ // It is incremented every time the API changes.
+-#define ANGLE_SH_VERSION 440
++#define ANGLE_SH_VERSION 441
+ 
+ enum ShShaderSpec
+ {
+@@ -1241,7 +1241,7 @@ extern const char kRasterizerDiscardEnabledConstName[];
+ extern const char kDepthWriteEnabledConstName[];
+ 
+ // Specialization constant to enable sample mask output.
+-extern const char kSampleMaskWriteEnabledConstName[];
++extern const char kCoverageMaskEnabledConstName[];
+ }  // namespace mtl
+ 
+ }  // namespace sh
+diff --git a/src/compiler/translator/msl/ConstantNames.cpp b/src/compiler/translator/msl/ConstantNames.cpp
+index 4f1cae5..1dab1f3 100644
+--- a/src/compiler/translator/msl/ConstantNames.cpp
++++ b/src/compiler/translator/msl/ConstantNames.cpp
+@@ -19,7 +19,7 @@ namespace mtl
+ const char kMultisampledRenderingConstName[]    = "ANGLEMultisampledRendering";
+ const char kRasterizerDiscardEnabledConstName[] = "ANGLERasterizerDisabled";
+ const char kDepthWriteEnabledConstName[]        = "ANGLEDepthWriteEnabled";
+-const char kSampleMaskWriteEnabledConstName[]   = "ANGLESampleMaskWriteEnabled";
++const char kCoverageMaskEnabledConstName[]      = "ANGLECoverageMaskEnabled";
+ }  // namespace mtl
+ 
+ }  // namespace sh
+diff --git a/src/compiler/translator/msl/EmitMetal.cpp b/src/compiler/translator/msl/EmitMetal.cpp
+index 9914f6c..4b036d0 100644
+--- a/src/compiler/translator/msl/EmitMetal.cpp
++++ b/src/compiler/translator/msl/EmitMetal.cpp
+@@ -1341,8 +1341,7 @@ void GenMetalTraverser::emitFieldDeclaration(const TField &field,
+                 }
+                 else
+                 {
+-                    mOut << " [[sample_mask, function_constant("
+-                         << sh::mtl::kSampleMaskWriteEnabledConstName << ")]]";
++                    mOut << " [[sample_mask, function_constant(ANGLESampleMaskWriteEnabled)]]";
+                 }
+             }
+             break;
+diff --git a/src/compiler/translator/msl/ProgramPrelude.cpp b/src/compiler/translator/msl/ProgramPrelude.cpp
+index 6c0f94e..8baab03 100644
+--- a/src/compiler/translator/msl/ProgramPrelude.cpp
++++ b/src/compiler/translator/msl/ProgramPrelude.cpp
+@@ -52,11 +52,16 @@ class ProgramPrelude : public TIntermTraverser
+                 break;
+             case MetalShaderType::Fragment:
+                 functionConstants();
+-                if (!ppc.writeHelperSampleMask)
++                // The sample mask is written for multisampled rendering when the shader writes
++                // gl_SampleMask, or when the coverage mask may clear samples. Otherwise the mask is
++                // all ones, and writing it would only disable hidden surface removal.
++                mOut << "constant bool ANGLESampleMaskWriteEnabled = "
++                     << mtl::kMultisampledRenderingConstName;
++                if (!ppc.usesSampleMask)
+                 {
+-                    mOut << "constant bool " << mtl::kSampleMaskWriteEnabledConstName << " = "
+-                         << mtl::kMultisampledRenderingConstName << ";\n";
++                    mOut << " && " << mtl::kCoverageMaskEnabledConstName;
+                 }
++                mOut << ";\n";
+                 break;
+             case MetalShaderType::Compute:
+                 ASSERT(0 && "compute shaders not currently supported");
+@@ -1390,10 +1395,12 @@ PROGRAM_PRELUDE_DECLARE(functionConstants,
+ #define ANGLE_RASTERIZATION_DISCARD_INDEX     0
+ #define ANGLE_MULTISAMPLED_RENDERING_INDEX    1
+ #define ANGLE_DEPTH_WRITE_ENABLED_INDEX       2
++#define ANGLE_COVERAGE_MASK_ENABLED_INDEX     4
+ 
+ constant bool ANGLERasterizerDisabled       [[function_constant(ANGLE_RASTERIZATION_DISCARD_INDEX)]];
+ constant bool ANGLEMultisampledRendering    [[function_constant(ANGLE_MULTISAMPLED_RENDERING_INDEX)]];
+ constant bool ANGLEDepthWriteEnabled        [[function_constant(ANGLE_DEPTH_WRITE_ENABLED_INDEX)]];
++constant bool ANGLECoverageMaskEnabled      [[function_constant(ANGLE_COVERAGE_MASK_ENABLED_INDEX)]];
+ 
+ #define ANGLE_ALPHA0
+ )")
+diff --git a/src/compiler/translator/msl/ProgramPrelude.h b/src/compiler/translator/msl/ProgramPrelude.h
+index 61762e0..27cc6ee 100644
+--- a/src/compiler/translator/msl/ProgramPrelude.h
++++ b/src/compiler/translator/msl/ProgramPrelude.h
+@@ -34,6 +34,7 @@ struct ProgramPreludeConfig
+     bool allowSamplerCompareGradient = false;
+     // The fragment shader always writes the sample mask, regardless of multisampling.
+     bool writeHelperSampleMask = false;
++    bool usesSampleMask = false;
+     // Use metal::extract_bits(index, 0, 32) to obscure indirect indices before clamping.
+     bool obscureIndirectIndicesWithExtractBits = false;
+     MetalShaderType shaderType = MetalShaderType::None;
+diff --git a/src/compiler/translator/msl/TranslatorMSL.cpp b/src/compiler/translator/msl/TranslatorMSL.cpp
+index 18a9821..eb5bdc0 100644
+--- a/src/compiler/translator/msl/TranslatorMSL.cpp
++++ b/src/compiler/translator/msl/TranslatorMSL.cpp
+@@ -647,13 +647,13 @@ TIntermTyped *CreateFragmentOutputLastComponent(TIntermBlock &root)
+             new TIntermIfElse(driverUniforms->getAlphaToCoverage(), alphaBlock, nullptr));
+     }
+ 
+-    // Sample mask assignment is guarded by ANGLEMultisampledRendering specialization constant
+-    TVariable *multisampledRenderingVar = new TVariable(
+-        &symbolTable, sh::ImmutableString(mtl::kMultisampledRenderingConstName),
++    // Sample mask assignment is guarded by ANGLESampleMaskWriteEnabled specialization constant
++    TVariable *sampleMaskWriteEnabledVar = new TVariable(
++        &symbolTable, sh::ImmutableString("ANGLESampleMaskWriteEnabled"),
+         StaticType::Get<EbtBool, EbpUndefined, EvqSpecConst, 1, 1>(), SymbolType::AngleInternal);
+     return RunAtTheEndOfShader(
+         &compiler, &root,
+-        new TIntermIfElse(new TIntermSymbol(multisampledRenderingVar), block, nullptr),
++        new TIntermIfElse(new TIntermSymbol(sampleMaskWriteEnabledVar), block, nullptr),
+         &symbolTable);
+ }
+ 
+@@ -1263,6 +1263,7 @@ bool TranslatorMSL::translateImpl(TInfoSinkBase &sink,
+                 else if (outputVarying.name == "gl_SampleMask")
+                 {
+                     usesSampleMask = true;
++                    ppc.usesSampleMask = true;
+                 }
+             }
+         }
+diff --git a/src/libANGLE/renderer/metal/ContextMtl.h b/src/libANGLE/renderer/metal/ContextMtl.h
+index f708a5e..ab13965 100644
+--- a/src/libANGLE/renderer/metal/ContextMtl.h
++++ b/src/libANGLE/renderer/metal/ContextMtl.h
+@@ -516,6 +516,13 @@ class ContextMtl : public ContextImpl, public mtl::Context
+     void updateScissor(const gl::State &glState);
+     void updateCullMode(const gl::State &glState);
+     void updateFrontFace(const gl::State &glState);
++    // The mask of the samples that GL_SAMPLE_COVERAGE and GL_SAMPLE_MASK keep, for rendering with
++    // sampleCount samples.
++    uint32_t getCoverageMask(uint32_t sampleCount) const;
++    // Whether the fragment shader has to apply the coverage mask, because GL_SAMPLE_COVERAGE,
++    // GL_SAMPLE_MASK or emulated GL_SAMPLE_ALPHA_TO_COVERAGE may clear samples.
++    bool isCoverageMaskEnabled(uint32_t sampleCount) const;
++    void invalidateRenderPipelineIfCoverageMaskEnabledChanged();
+     void updateDrawFrameBufferBinding(const gl::Context *context);
+     void updateProgramExecutable(const gl::Context *context);
+     void updateVertexArray(const gl::Context *context);
+diff --git a/src/libANGLE/renderer/metal/ContextMtl.mm b/src/libANGLE/renderer/metal/ContextMtl.mm
+index c8e8f7f..82ba7a7 100644
+--- a/src/libANGLE/renderer/metal/ContextMtl.mm
++++ b/src/libANGLE/renderer/metal/ContextMtl.mm
+@@ -1227,6 +1227,7 @@ angle::Result ContextMtl::syncState(const gl::Context *context,
+                 if (getDisplay()->getFeatures().emulateAlphaToCoverage.enabled)
+                 {
+                     invalidateDriverUniforms();
++                    invalidateRenderPipelineIfCoverageMaskEnabledChanged();
+                 }
+                 else
+                 {
+@@ -1238,6 +1239,7 @@ angle::Result ContextMtl::syncState(const gl::Context *context,
+             case gl::state::DIRTY_BIT_SAMPLE_MASK_ENABLED:
+             case gl::state::DIRTY_BIT_SAMPLE_MASK:
+                 invalidateDriverUniforms();
++                invalidateRenderPipelineIfCoverageMaskEnabledChanged();
+                 break;
+             case gl::state::DIRTY_BIT_DEPTH_TEST_ENABLED:
+                 mDepthStencilDesc.updateDepthTestEnabled(glState.getDepthStencilState());
+@@ -2899,31 +2901,7 @@ angle::Result ContextMtl::handleDirtyDriverUniforms(const gl::Context *context,
+         (transformDepth << sh::vk::kDriverUniformsMiscTransformDepthOffset) |
+         (alphaToCoverage << sh::vk::kDriverUniformsMiscAlphaToCoverageOffset);
+ 
+-    // Sample coverage mask
+-    if (mState.isSampleCoverageEnabled())
+-    {
+-        const uint32_t sampleBitCount = mDrawFramebuffer->getSamples();
+-        ASSERT(sampleBitCount < 32);
+-        const uint32_t coverageSampleBitCount =
+-            static_cast<uint32_t>(std::round(mState.getSampleCoverageValue() * sampleBitCount));
+-        uint32_t coverageMask = (1u << coverageSampleBitCount) - 1;
+-        if (mState.getSampleCoverageInvert())
+-        {
+-            const uint32_t sampleMask = (1u << sampleBitCount) - 1;
+-            coverageMask              = sampleMask & (~coverageMask);
+-        }
+-        mDriverUniforms.coverageMask = coverageMask;
+-    }
+-    else
+-    {
+-        mDriverUniforms.coverageMask = 0xFFFFFFFFu;
+-    }
+-
+-    // Sample mask
+-    if (mState.isSampleMaskEnabled())
+-    {
+-        mDriverUniforms.coverageMask &= mState.getSampleMaskWord(0);
+-    }
++    mDriverUniforms.coverageMask = getCoverageMask(mDrawFramebuffer->getSamples());
+ 
+     ANGLE_TRY(
+         fillDriverXFBUniforms(drawCallFirstVertex, verticesPerInstance, /** skippedInstances */ 0));
+@@ -2984,6 +2962,58 @@ angle::Result ContextMtl::handleDirtyDepthStencilState(const gl::Context *contex
+     return angle::Result::Continue;
+ }
+ 
++uint32_t ContextMtl::getCoverageMask(uint32_t sampleCount) const
++{
++    // Sample coverage mask
++    uint32_t coverageMask = 0xFFFFFFFFu;
++    if (mState.isSampleCoverageEnabled())
++    {
++        ASSERT(sampleCount < 32);
++        const uint32_t coverageSampleBitCount =
++            static_cast<uint32_t>(std::round(mState.getSampleCoverageValue() * sampleCount));
++        coverageMask = (1u << coverageSampleBitCount) - 1;
++        if (mState.getSampleCoverageInvert())
++        {
++            const uint32_t sampleMask = (1u << sampleCount) - 1;
++            coverageMask              = sampleMask & (~coverageMask);
++        }
++    }
++
++    // Sample mask
++    if (mState.isSampleMaskEnabled())
++    {
++        coverageMask &= mState.getSampleMaskWord(0);
++    }
++    return coverageMask;
++}
++
++bool ContextMtl::isCoverageMaskEnabled(uint32_t sampleCount) const
++{
++    if (sampleCount <= 1)
++    {
++        return false;
++    }
++    if (mState.isSampleAlphaToCoverageEnabled() &&
++        getDisplay()->getFeatures().emulateAlphaToCoverage.enabled)
++    {
++        return true;
++    }
++    ASSERT(sampleCount < 32);
++    const uint32_t allSamples = (1u << sampleCount) - 1;
++    return (getCoverageMask(sampleCount) & allSamples) != allSamples;
++}
++
++void ContextMtl::invalidateRenderPipelineIfCoverageMaskEnabledChanged()
++{
++    // A change of the draw framebuffer invalidates the render pipeline, and checkIfPipelineChanged()
++    // then computes the state for the sample count of the new framebuffer.
++    const uint32_t sampleCount = mDrawFramebuffer ? mDrawFramebuffer->getSamples() : 1;
++    if (isCoverageMaskEnabled(sampleCount) != mRenderPipelineDesc.getCoverageMaskEnabled())
++    {
++        invalidateRenderPipeline();
++    }
++}
++
+ angle::Result ContextMtl::handleDirtyDepthBias(const gl::Context *context)
+ {
+     const gl::RasterizerState &rasterState = mState.getRasterizerState();
+@@ -3043,6 +3073,8 @@ angle::Result ContextMtl::checkIfPipelineChanged(const gl::Context *context,
+             mState.isSampleAlphaToCoverageEnabled() &&
+             mRenderPipelineDesc.outputDescriptor.getRasterSampleCount() > 1 &&
+             !getDisplay()->getFeatures().emulateAlphaToCoverage.enabled);
++        mRenderPipelineDesc.setCoverageMaskEnabled(isCoverageMaskEnabled(
++            static_cast<uint32_t>(mRenderPipelineDesc.outputDescriptor.getRasterSampleCount())));
+ 
+         mRenderPipelineDesc.outputDescriptor.updateEnabledDrawBuffers(
+             mDrawFramebuffer->getState().getEnabledDrawBuffers());
+diff --git a/src/libANGLE/renderer/metal/ProgramExecutableMtl.h b/src/libANGLE/renderer/metal/ProgramExecutableMtl.h
+index 31a1c32..306253a 100644
+--- a/src/libANGLE/renderer/metal/ProgramExecutableMtl.h
++++ b/src/libANGLE/renderer/metal/ProgramExecutableMtl.h
+@@ -82,7 +82,7 @@ struct ProgramArgumentBufferEncoderMtl
+     mtl::BufferPool bufferPool;
+ };
+ 
+-constexpr size_t kFragmentShaderVariants = 4;
++constexpr size_t kFragmentShaderVariants = 8;
+ 
+ // Represents a specialized shader variant. For example, a shader variant with fragment coverage
+ // mask enabled and a shader variant without.
+@@ -302,7 +302,8 @@ class ProgramExecutableMtl : public ProgramExecutableImpl
+     // - Vertex shader: One with emulated rasterization discard, one with true rasterization
+     // discard, one without.
+     mtl::RenderPipelineRasterStateMap<ProgramShaderObjVariantMtl> mVertexShaderVariants;
+-    // - Fragment shader: Combinations of sample coverage mask and depth write enabled states.
++    // - Fragment shader: Combinations of multisampled rendering, depth write enabled and coverage
++    // mask enabled states. The coverage mask is only enabled for multisampled rendering.
+     std::array<ProgramShaderObjVariantMtl, kFragmentShaderVariants> mFragmentShaderVariants;
+ 
+     // Cached references of current shader variants.
+diff --git a/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm b/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm
+index 36f04dd..29677fa 100644
+--- a/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm
++++ b/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm
+@@ -243,13 +243,29 @@ angle::Result ConvertUniformBufferData(ContextMtl *contextMtl,
+     return angle::Result::Continue;
+ }
+ 
+-constexpr size_t PipelineParametersToFragmentShaderVariantIndex(bool multisampledRendering,
+-                                                                bool allowFragDepthWrite)
++struct FragmentShaderVariantParameters
+ {
+-    const size_t index = (allowFragDepthWrite << 1) | multisampledRendering;
+-    ASSERT(index < kFragmentShaderVariants);
+-    return index;
+-}
++    explicit FragmentShaderVariantParameters(const mtl::RenderPipelineDesc &pipelineDesc)
++        : multisampledRendering(pipelineDesc.outputDescriptor.getRasterSampleCount() > 1),
++          allowFragDepthWrite(pipelineDesc.outputDescriptor.getDepthAttachmentPixelFormat() !=
++                              MTLPixelFormatInvalid),
++          coverageMaskEnabled(pipelineDesc.getCoverageMaskEnabled())
++    {
++        ASSERT(!coverageMaskEnabled || multisampledRendering);
++    }
++
++    size_t variantIndex() const
++    {
++        const size_t index =
++            (coverageMaskEnabled << 2) | (allowFragDepthWrite << 1) | multisampledRendering;
++        ASSERT(index < kFragmentShaderVariants);
++        return index;
++    }
++
++    bool multisampledRendering;
++    bool allowFragDepthWrite;
++    bool coverageMaskEnabled;
++};
+ 
+ void InitArgumentBufferEncoder(mtl::Context *context,
+                                id<MTLFunction> function,
+@@ -948,13 +964,9 @@ angle::Result ProgramExecutableMtl::setupDrawPipeline(ContextMtl *context,
+     mSamplerBindingsDirty.set();
+     mCurrentShaderVariants[gl::ShaderType::Vertex] =
+         &mVertexShaderVariants[pipelineDesc.getRasterizationType()];
+-    const bool multisampledRendering = pipelineDesc.outputDescriptor.getRasterSampleCount() > 1;
+-    const bool allowFragDepthWrite =
+-        pipelineDesc.outputDescriptor.getDepthAttachmentPixelFormat() != MTLPixelFormatInvalid;
+     mCurrentShaderVariants[gl::ShaderType::Fragment] =
+         pipelineDesc.rasterizationEnabled()
+-            ? &mFragmentShaderVariants[PipelineParametersToFragmentShaderVariantIndex(
+-                  multisampledRendering, allowFragDepthWrite)]
++            ? &mFragmentShaderVariants[FragmentShaderVariantParameters(pipelineDesc).variantIndex()]
+             : nullptr;
+     return angle::Result::Continue;
+ }
+@@ -1086,15 +1098,10 @@ angle::Result ProgramExecutableMtl::getSpecializedShader(
+     }  // if (shaderType == gl::ShaderType::Vertex)
+     else if (shaderType == gl::ShaderType::Fragment)
+     {
+-        // For fragment shader, we need to create 4 variants,
+-        // combining multisampled rendering and depth write enabled states.
+-        const bool multisampledRendering =
+-            renderPipelineDesc.outputDescriptor.getRasterSampleCount() > 1;
+-        const bool allowFragDepthWrite =
+-            renderPipelineDesc.outputDescriptor.getDepthAttachmentPixelFormat() !=
+-            MTLPixelFormatInvalid;
+-        shaderVariant = &mFragmentShaderVariants[PipelineParametersToFragmentShaderVariantIndex(
+-            multisampledRendering, allowFragDepthWrite)];
++        // For fragment shader, we need to create variants combining multisampled rendering, depth
++        // write enabled and coverage mask enabled states.
++        const FragmentShaderVariantParameters parameters(renderPipelineDesc);
++        shaderVariant = &mFragmentShaderVariants[parameters.variantIndex()];
+         if (shaderVariant->metalShader)
+         {
+             // Already created.
+@@ -1110,13 +1117,19 @@ angle::Result ProgramExecutableMtl::getSpecializedShader(
+             NSString *depthWriteEnabledStr =
+                 [NSString stringWithUTF8String:sh::mtl::kDepthWriteEnabledConstName];
+ 
++            NSString *coverageMaskEnabledStr =
++                [NSString stringWithUTF8String:sh::mtl::kCoverageMaskEnabledConstName];
++
+             funcConstants = angle::adoptObjCPtr([[MTLFunctionConstantValues alloc] init]);
+-            [funcConstants setConstantValue:&multisampledRendering
++            [funcConstants setConstantValue:&parameters.multisampledRendering
+                                        type:MTLDataTypeBool
+                                    withName:multisampledRenderingStr];
+-            [funcConstants setConstantValue:&allowFragDepthWrite
++            [funcConstants setConstantValue:&parameters.allowFragDepthWrite
+                                        type:MTLDataTypeBool
+                                    withName:depthWriteEnabledStr];
++            [funcConstants setConstantValue:&parameters.coverageMaskEnabled
++                                       type:MTLDataTypeBool
++                                   withName:coverageMaskEnabledStr];
+         }
+ 
+     }  // gl::ShaderType::Fragment
+diff --git a/src/libANGLE/renderer/metal/mtl_state_cache.h b/src/libANGLE/renderer/metal/mtl_state_cache.h
+index 329402d..7918d2c 100644
+--- a/src/libANGLE/renderer/metal/mtl_state_cache.h
++++ b/src/libANGLE/renderer/metal/mtl_state_cache.h
+@@ -589,7 +589,8 @@ class RenderPipelineDesc
+     constexpr RenderPipelineDesc()
+         : mInputPrimitiveTopology(MTLPrimitiveTopologyClassUnspecified),
+           mAlphaToCoverageEnabled(false),
+-          mRasterizationType(static_cast<uint32_t>(RenderPipelineRasterization::Enabled))
++          mRasterizationType(static_cast<uint32_t>(RenderPipelineRasterization::Enabled)),
++          mCoverageMaskEnabled(false)
+     {}
+     bool operator==(const RenderPipelineDesc &rhs) const = default;
+     size_t hash() const;
+@@ -623,6 +624,10 @@ class RenderPipelineDesc
+     {
+         return static_cast<RenderPipelineRasterization>(mRasterizationType);
+     }
++    // Whether the fragment shader has to apply the coverage mask of the driver uniforms, because
++    // it may clear samples. Only for multisampled rendering.
++    void setCoverageMaskEnabled(bool value) { mCoverageMaskEnabled = static_cast<uint32_t>(value); }
++    bool getCoverageMaskEnabled() const { return mCoverageMaskEnabled; }
+ 
+   private:
+     uint32_t mInputPrimitiveTopology : 8;  // MTLPrimitiveTopologyClass.
+@@ -631,7 +636,8 @@ class RenderPipelineDesc
+     // These flags are for emulation and do not correspond to any flags in
+     // MTLRenderPipelineDescriptor descriptor. These flags should be used by
+     // RenderPipelineCacheSpecializeShaderFactory.
+-    uint32_t mRasterizationType : 16;  // RenderPipelineRasterization + padding.
++    uint32_t mRasterizationType : 8;    // RenderPipelineRasterization.
++    uint32_t mCoverageMaskEnabled : 8;  // bool + padding.
+ };
+ static_assert(alignof(RenderPipelineDesc) <= 4);
+ static_assert(sizeof(RenderPipelineDesc) == 336);
+@@ -641,7 +647,8 @@ inline size_t RenderPipelineDesc::hash() const
+ {
+     return angle::HashMultiple(
+         vertexDescriptor, outputDescriptor, static_cast<uint8_t>(mInputPrimitiveTopology),
+-        static_cast<bool>(mAlphaToCoverageEnabled), static_cast<uint8_t>(mRasterizationType));
++        static_cast<bool>(mAlphaToCoverageEnabled), static_cast<uint8_t>(mRasterizationType),
++        static_cast<bool>(mCoverageMaskEnabled));
+ }
+ 
+ struct RenderPassAttachmentDesc

@@ -28,8 +28,8 @@ diff --git a/src/libANGLE/renderer/metal/mtl_resources.mm b/src/libANGLE/rendere
 diff --git a/src/tests/angle_white_box_tests.gni b/src/tests/angle_white_box_tests.gni
 --- a/src/tests/angle_white_box_tests.gni
 +++ b/src/tests/angle_white_box_tests.gni
-@@ -23,4 +23,7 @@ angle_white_box_tests_vulkan_sources = [
-   "gl_tests/VulkanMultithreadingTest.cpp",
+@@ -28,4 +28,7 @@ angle_white_box_tests_vulkan_sources = [
+   "gl_tests/VulkanPipelineBinaryTest.cpp",
    "gl_tests/VulkanUniformUpdatesTest.cpp",
  ]
 -angle_white_box_tests_metal_sources = [ "gl_tests/BufferPoolTestMetal.mm" ]

@@ -1,0 +1,1892 @@
+Metal: clamp fixed-point shadow comparison references.
+
+Issue: https://issues.angleproject.org/issues/586576671
+
+OpenGL ES 3.0 section 3.8.15 requires clamping fixed-point depth texture
+references to [0, 1], but not floating-point depth references. D24 and
+D24S8 can use floating-point Metal storage, whose comparison sampler does
+not perform that clamp.
+
+Classify formats when native storage is created, reuse the dirty-texture
+walk, and map shadow samplers to their reflected Metal texture slots,
+including arrays and slots occupied by image-backed pixel local storage.
+Ordinary texture environments and non-shadow Metal source are unchanged.
+
+Specialize the first comparison mask per shader stage. If that stage's
+mask changes after use, switch it once to uniform-driven clamping instead
+of repeatedly switching shaders and pipelines. Reuse padding in the
+existing 64-byte driver uniforms and upload only changed stages when
+other driver uniforms are clean. Keep cold pipeline setup out of the
+common draw path and avoid an unbounded cache of format specializations.
+No extra texture samples or per-draw format scans are introduced.
+
+Include regression coverage for fixed/floating depth formats, both
+out-of-range directions, shadow function variants, sampler arrays,
+vertex/fragment stages, repeated program switching, texture format and
+base-level changes, ordinary depth sampling, shadow texture-size queries,
+image-backed pixel local storage, and program-binary loading.
+
+diff --git a/src/compiler/translator/msl/DriverUniformMetal.cpp b/src/compiler/translator/msl/DriverUniformMetal.cpp
+index b61382b..75b0baf 100644
+--- a/src/compiler/translator/msl/DriverUniformMetal.cpp
++++ b/src/compiler/translator/msl/DriverUniformMetal.cpp
+@@ -73,4 +73,9 @@ TIntermTyped *DriverUniformMetal::getOpaqueZeroField() const
+     return createDriverUniformRef(kOpaqueZero);
+ }
+ 
++TIntermTyped *DriverUniformMetal::getShadowSamplerMaskField() const
++{
++    return createDriverUniformRef(kUnused);
++}
++
+ }  // namespace sh
+diff --git a/src/compiler/translator/msl/DriverUniformMetal.h b/src/compiler/translator/msl/DriverUniformMetal.h
+index 68d0d59..0fe6470 100644
+--- a/src/compiler/translator/msl/DriverUniformMetal.h
++++ b/src/compiler/translator/msl/DriverUniformMetal.h
+@@ -26,6 +26,7 @@ class DriverUniformMetal : public DriverUniformExtended
+ 
+     TIntermTyped *getCoverageMaskField() const;
+     TIntermTyped *getOpaqueZeroField() const;
++    TIntermTyped *getShadowSamplerMaskField() const;
+ 
+   protected:
+     TFieldList *createUniformFields(TSymbolTable *symbolTable) override;
+diff --git a/src/compiler/translator/msl/EmitMetal.cpp b/src/compiler/translator/msl/EmitMetal.cpp
+index 451467d..3b62ea4 100644
+--- a/src/compiler/translator/msl/EmitMetal.cpp
++++ b/src/compiler/translator/msl/EmitMetal.cpp
+@@ -2360,6 +2360,18 @@ bool GenMetalTraverser::visitAggregate(Visit, TIntermAggregate *aggregateNode)
+             case TOperator::EOpCallInternalRawFunction:
+             {
+                 const TFunction &func = *aggregateNode->getFunction();
++                if (Name(func) == Name("textureBindingIndex"))
++                {
++                    ASSERT(args.size() == 1);
++                    const TIntermSymbol *texture = args[0]->getAsSymbolNode();
++                    ASSERT(texture);
++                    TranslatorMetalReflection *reflection =
++                        mtl::getTranslatorMetalReflection(&mCompiler);
++                    mOut << reflection->getTextureBinding(
++                                reflection->getOriginalName(texture->variable().uniqueId().get()))
++                         << "u";
++                    return false;
++                }
+                 emitNameOf(func);
+                 //'@' symbol in name specifices a macro substitution marker.
+                 if (!func.name().contains("@"))
+diff --git a/src/compiler/translator/msl/ProgramPrelude.cpp b/src/compiler/translator/msl/ProgramPrelude.cpp
+index 5850160..6c0f94e 100644
+--- a/src/compiler/translator/msl/ProgramPrelude.cpp
++++ b/src/compiler/translator/msl/ProgramPrelude.cpp
+@@ -176,6 +176,7 @@ class ProgramPrelude : public TIntermTraverser
+     void castMatrix();
+     void functionConstants();
+     void textureEnv();
++    void shadowTextureEnv();
+     void texelFetch_2D();
+     void texelFetch_3D();
+     void texelFetch_2DArray();
+@@ -285,6 +286,7 @@ class ProgramPrelude : public TIntermTraverser
+     void textureProjOffsetBias_2DShadow();
+     void textureProjOffsetBias_3D();
+     void textureSize_2D();
++    void textureSize_2DShadow();
+     void textureSize_3D();
+     void textureSize_2DArray();
+     void textureSize_2DArrayShadow();
+@@ -1359,6 +1361,30 @@ struct ANGLE_TextureEnv
+ };
+ )")
+ 
++PROGRAM_PRELUDE_DECLARE(shadowTextureEnv,
++                        R"(
++constant uint ANGLEFixedDepthTextureMask [[function_constant(6)]];
++constant bool ANGLEUseDynamicDepthTextureMask [[function_constant(7)]];
++
++template <typename T>
++struct ANGLE_ShadowTextureEnv
++{
++    thread T *texture;
++    thread metal::sampler *sampler;
++    uint textureIndex;
++    uint fixedDepthTextureMask;
++
++    ANGLE_ALWAYS_INLINE float clampCompareReference(float reference) const
++    {
++        uint mask = ANGLEUseDynamicDepthTextureMask ? fixedDepthTextureMask
++                                                   : ANGLEFixedDepthTextureMask;
++        return (mask & (1u << textureIndex)) != 0
++                   ? metal::saturate(reference)
++                   : reference;
++    }
++};
++)")
++
+ PROGRAM_PRELUDE_DECLARE(functionConstants,
+                         R"(
+ #define ANGLE_RASTERIZATION_DISCARD_INDEX     0
+@@ -1569,71 +1595,71 @@ ANGLE_ALWAYS_INLINE auto ANGLE_texture(
+ PROGRAM_PRELUDE_DECLARE(texture_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_texture(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float3 const coord)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z);
++    return env.texture->sample_compare(*env.sampler, coord.xy, env.clampCompareReference(coord.z));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureBias_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_texture(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float3 const coord,
+     float const bias)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::bias(bias));
++    return env.texture->sample_compare(*env.sampler, coord.xy, env.clampCompareReference(coord.z), metal::bias(bias));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(texture_2DArrayShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_texture(
+-    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d_array<float>> &env,
+     metal::float4 const coord)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w);
++    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), env.clampCompareReference(coord.w));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureBias_2DArrayShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_texture(
+-    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d_array<float>> &env,
+     metal::float4 const coord,
+     float const bias)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::bias(bias));
++    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), env.clampCompareReference(coord.w), metal::bias(bias));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(texture_CubeShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_texture(
+-    thread ANGLE_TextureEnv<metal::depthcube<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depthcube<float>> &env,
+     metal::float4 const coord)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xyz, coord.w);
++    return env.texture->sample_compare(*env.sampler, coord.xyz, env.clampCompareReference(coord.w));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureBias_CubeShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_texture(
+-    thread ANGLE_TextureEnv<metal::depthcube<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depthcube<float>> &env,
+     metal::float4 const coord,
+     float const bias)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xyz, coord.w, metal::bias(bias));
++    return env.texture->sample_compare(*env.sampler, coord.xyz, env.clampCompareReference(coord.w), metal::bias(bias));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(texture2D,
+                         R"(
+@@ -1955,69 +1981,69 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureGrad_2DShadow,
+                                mAllowSamplerCompareGradient,
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float3 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::gradient2d(dPdx, dPdy));
++    return env.texture->sample_compare(*env.sampler, coord.xy, env.clampCompareReference(coord.z), metal::gradient2d(dPdx, dPdy));
+ }
+ )",
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float3 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy)
+ {
+     const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+     const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+-    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::level(lod));
++    return env.texture->sample_compare(*env.sampler, coord.xy, env.clampCompareReference(coord.z), metal::level(lod));
+ }
+ )",
+-                               textureEnv())
++                               shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE_SELECT(textureGrad_2DArrayShadow,
+                                mAllowSamplerCompareGradient,
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
+-    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d_array<float>> &env,
+     metal::float4 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::gradient2d(dPdx, dPdy));
++    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), env.clampCompareReference(coord.w), metal::gradient2d(dPdx, dPdy));
+ }
+ )",
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
+-    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d_array<float>> &env,
+     metal::float4 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy)
+ {
+     const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+     const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+-    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::level(lod));
++    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), env.clampCompareReference(coord.w), metal::level(lod));
+ }
+ )",
+-                               textureEnv())
++                               shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE_SELECT(textureGrad_CubeShadow,
+                                mAllowSamplerCompareGradient,
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
+-    thread ANGLE_TextureEnv<metal::depthcube<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depthcube<float>> &env,
+     metal::float4 const coord,
+     metal::float3 const dPdx,
+     metal::float3 const dPdy)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xyz, coord.w, metal::gradientcube(dPdx, dPdy));
++    return env.texture->sample_compare(*env.sampler, coord.xyz, env.clampCompareReference(coord.w), metal::gradientcube(dPdx, dPdy));
+ }
+ )",
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
+-    thread ANGLE_TextureEnv<metal::depthcube<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depthcube<float>> &env,
+     metal::float4 const coord,
+     metal::float3 const dPdx,
+     metal::float3 const dPdy)
+@@ -2031,10 +2057,10 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
+     const float4 d = (float4(dQdx.xy, dQdy.xy) - (Q.xy / Q.z).xyxy * float4(dQdx.zz, dQdy.zz)) / Q.z;
+     const float dim = float(env.texture->get_width(0));
+     const float lod = -1.0 + 0.5 * metal::log2(dim * dim * metal::max(metal::length_squared(d.xy), metal::length_squared(d.zw)));
+-    return env.texture->sample_compare(*env.sampler, coord.xyz, coord.w, metal::level(lod));
++    return env.texture->sample_compare(*env.sampler, coord.xyz, env.clampCompareReference(coord.w), metal::level(lod));
+ }
+ )",
+-                               textureEnv())
++                               shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureGradOffset_2D,
+                         R"(
+@@ -2085,18 +2111,18 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureGradOffset_2DShadow,
+                                mAllowSamplerCompareGradient,
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float3 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy,
+     metal::int2 const offset)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::gradient2d(dPdx, dPdy), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy, env.clampCompareReference(coord.z), metal::gradient2d(dPdx, dPdy), offset);
+ }
+ )",
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float3 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy,
+@@ -2104,27 +2130,27 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
+ {
+     const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+     const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+-    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::level(lod), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy, env.clampCompareReference(coord.z), metal::level(lod), offset);
+ }
+ )",
+-                               textureEnv())
++                               shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE_SELECT(textureGradOffset_2DArrayShadow,
+                                mAllowSamplerCompareGradient,
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d_array<float>> &env,
+     metal::float4 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy,
+     metal::int2 const offset)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::gradient2d(dPdx, dPdy), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), env.clampCompareReference(coord.w), metal::gradient2d(dPdx, dPdy), offset);
+ }
+ )",
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d_array<float>> &env,
+     metal::float4 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy,
+@@ -2132,10 +2158,10 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
+ {
+     const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+     const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+-    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::level(lod), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), env.clampCompareReference(coord.w), metal::level(lod), offset);
+ }
+ )",
+-                               textureEnv())
++                               shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureLod_2D,
+                         R"(
+@@ -2179,14 +2205,14 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLod(
+ PROGRAM_PRELUDE_DECLARE(textureLod_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureLod(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float3 const coord,
+     float const level)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::level(level));
++    return env.texture->sample_compare(*env.sampler, coord.xy, env.clampCompareReference(coord.z), metal::level(level));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureLod_2DArray,
+                         R"(
+@@ -2204,26 +2230,26 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLod(
+ PROGRAM_PRELUDE_DECLARE(textureLod_CubeShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureLod(
+-    thread ANGLE_TextureEnv<metal::depthcube<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depthcube<float>> &env,
+     metal::float4 const coord,
+     float const level)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xyz, coord.w, metal::level(level));
++    return env.texture->sample_compare(*env.sampler, coord.xyz, env.clampCompareReference(coord.w), metal::level(level));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureLod_2DArrayShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureLod(
+-    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d_array<float>> &env,
+     metal::float4 const coord,
+     float const level)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::level(level));
++    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), env.clampCompareReference(coord.w), metal::level(level));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureLodOffset_2D,
+                         R"(
+@@ -2256,15 +2282,15 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLodOffset(
+ PROGRAM_PRELUDE_DECLARE(textureLodOffset_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureLodOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float3 const coord,
+     float const level,
+     int2 const offset)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::level(level), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy, env.clampCompareReference(coord.z), metal::level(level), offset);
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureLodOffset_2DArray,
+                         R"(
+@@ -2283,15 +2309,15 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLodOffset(
+ PROGRAM_PRELUDE_DECLARE(textureLodOffset_2DArrayShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureLodOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d_array<float>> &env,
+     metal::float4 const coord,
+     float const level,
+     metal::int2 const offset)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::level(level), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), env.clampCompareReference(coord.w), metal::level(level), offset);
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureOffset_2D,
+                         R"(
+@@ -2377,52 +2403,52 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureOffset(
+ PROGRAM_PRELUDE_DECLARE(textureOffset_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float3 const coord,
+     metal::int2 const offset)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy, env.clampCompareReference(coord.z), offset);
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureOffsetBias_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float3 const coord,
+     metal::int2 const offset,
+     float const bias)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, coord.z, metal::bias(bias), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy, env.clampCompareReference(coord.z), metal::bias(bias), offset);
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureOffset_2DArrayShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d_array<float>> &env,
+     metal::float4 const coord,
+     metal::int2 const offset)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), env.clampCompareReference(coord.w), offset);
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureOffsetBias_2DArrayShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d_array<float>> &env,
+     metal::float4 const coord,
+     metal::int2 const offset,
+     float const bias)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), coord.w, metal::bias(bias), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy, uint32_t(metal::round(coord.z)), env.clampCompareReference(coord.w), metal::bias(bias), offset);
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureProj_2D_float3,
+                         R"(
+@@ -2502,25 +2528,25 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProj(
+ PROGRAM_PRELUDE_DECLARE(textureProj_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureProj(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float4 const coord)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w);
++    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, env.clampCompareReference(coord.z/coord.w));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureProjBias_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureProj(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float4 const coord,
+     float const bias)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::bias(bias));
++    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, env.clampCompareReference(coord.z/coord.w), metal::bias(bias));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureProjGrad_2D_float3,
+                         R"(
+@@ -2554,27 +2580,27 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureProjGrad_2DShadow,
+                                mAllowSamplerCompareGradient,
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGrad(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float4 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::gradient2d(dPdx, dPdy));
++    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, env.clampCompareReference(coord.z/coord.w), metal::gradient2d(dPdx, dPdy));
+ }
+ )",
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGrad(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float4 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy)
+ {
+     const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+     const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+-    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::level(lod));
++    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, env.clampCompareReference(coord.z/coord.w), metal::level(lod));
+ }
+ )",
+-                               textureEnv())
++                               shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureProjGrad_3D,
+                         R"(
+@@ -2624,18 +2650,18 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureProjGradOffset_2DShadow,
+                                mAllowSamplerCompareGradient,
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGradOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float4 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy,
+     int2 const offset)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::gradient2d(dPdx, dPdy), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, env.clampCompareReference(coord.z/coord.w), metal::gradient2d(dPdx, dPdy), offset);
+ }
+ )",
+                                R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGradOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float4 const coord,
+     metal::float2 const dPdx,
+     metal::float2 const dPdy,
+@@ -2643,10 +2669,10 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGradOffset(
+ {
+     const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
+     const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
+-    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::level(lod), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, env.clampCompareReference(coord.z/coord.w), metal::level(lod), offset);
+ }
+ )",
+-                               textureEnv())
++                               shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureProjGradOffset_3D,
+                         R"(
+@@ -2692,14 +2718,14 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjLod(
+ PROGRAM_PRELUDE_DECLARE(textureProjLod_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjLod(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float4 const coord,
+     float const level)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::level(level));
++    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, env.clampCompareReference(coord.z/coord.w), metal::level(level));
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureProjLod_3D,
+                         R"(
+@@ -2745,15 +2771,15 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjLodOffset(
+ PROGRAM_PRELUDE_DECLARE(textureProjLodOffset_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjLodOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float4 const coord,
+     float const level,
+     int2 const offset)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::level(level), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, env.clampCompareReference(coord.z/coord.w), metal::level(level), offset);
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureProjLodOffset_3D,
+                         R"(
+@@ -2853,27 +2879,27 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjOffset(
+ PROGRAM_PRELUDE_DECLARE(textureProjOffset_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float4 const coord,
+     int2 const offset)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, env.clampCompareReference(coord.z/coord.w), offset);
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureProjOffsetBias_2DShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjOffset(
+-    thread ANGLE_TextureEnv<metal::depth2d<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d<float>> &env,
+     metal::float4 const coord,
+     int2 const offset,
+     float const bias)
+ {
+-    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, coord.z/coord.w, metal::bias(bias), offset);
++    return env.texture->sample_compare(*env.sampler, coord.xy/coord.w, env.clampCompareReference(coord.z/coord.w), metal::bias(bias), offset);
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureSize_2D,
+                         R"(
+@@ -2887,6 +2913,18 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureSize(
+ )",
+                         textureEnv())
+ 
++PROGRAM_PRELUDE_DECLARE(textureSize_2DShadow,
++                        R"(
++template <typename Texture>
++ANGLE_ALWAYS_INLINE auto ANGLE_textureSize(
++    thread ANGLE_ShadowTextureEnv<Texture> &env,
++    int const level)
++{
++    return int2(env.texture->get_width(uint32_t(level)), env.texture->get_height(uint32_t(level)));
++}
++)",
++                        shadowTextureEnv())
++
+ PROGRAM_PRELUDE_DECLARE(textureSize_3D,
+                         R"(
+ template <typename T>
+@@ -2914,13 +2952,13 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureSize(
+ PROGRAM_PRELUDE_DECLARE(textureSize_2DArrayShadow,
+                         R"(
+ ANGLE_ALWAYS_INLINE auto ANGLE_textureSize(
+-    thread ANGLE_TextureEnv<metal::depth2d_array<float>> &env,
++    thread ANGLE_ShadowTextureEnv<metal::depth2d_array<float>> &env,
+     int const level)
+ {
+     return int3(env.texture->get_width(uint32_t(level)), env.texture->get_height(uint32_t(level)), env.texture->get_array_size());
+ }
+ )",
+-                        textureEnv())
++                        shadowTextureEnv())
+ 
+ PROGRAM_PRELUDE_DECLARE(textureSize_2DMS,
+                         R"(
+@@ -3485,12 +3523,15 @@ ProgramPrelude::FuncToEmitter ProgramPrelude::BuildFuncToEmitter()
+                 return pp.textureSize_2DArray();
+             case EbtSampler2DArrayShadow:
+                 return pp.textureSize_2DArrayShadow();
++            case EbtSampler2DShadow:
++            case EbtSamplerCubeShadow:
++                return pp.textureSize_2DShadow();
+             case EbtSampler2DMS:
+             case EbtISampler2DMS:
+             case EbtUSampler2DMS:
+                 return pp.textureSize_2DMS();
+             default:
+-                // Same wrapper for 2D, 2D Shadow, Cube, and Cube Shadow
++                // Same wrapper for 2D and Cube.
+                 return pp.textureSize_2D();
+         }
+     });
+@@ -4009,6 +4050,10 @@ void ProgramPrelude::visitVariable(const Name &name, const TType &type)
+         {
+             textureEnv();
+         }
++        else if (typeName.beginsWith(Name("ShadowTextureEnv<")))
++        {
++            shadowTextureEnv();
++        }
+     }
+     else
+     {
+diff --git a/src/compiler/translator/msl/RewritePipelines.cpp b/src/compiler/translator/msl/RewritePipelines.cpp
+index d45be1a..0507a68 100644
+--- a/src/compiler/translator/msl/RewritePipelines.cpp
++++ b/src/compiler/translator/msl/RewritePipelines.cpp
+@@ -11,6 +11,7 @@
+ #include "compiler/translator/IntermRebuild.h"
+ #include "compiler/translator/msl/AstHelpers.h"
+ #include "compiler/translator/msl/DiscoverDependentFunctions.h"
++#include "compiler/translator/msl/DriverUniformMetal.h"
+ #include "compiler/translator/msl/IdGen.h"
+ #include "compiler/translator/msl/MapSymbols.h"
+ #include "compiler/translator/msl/Pipeline.h"
+@@ -487,9 +488,10 @@ class PipelineFunctionEnv
+                 for (const TField *field : mPipelineStruct.external->fields())
+                 {
+                     const TStructure *textureEnv = field->type()->getStruct();
+-                    ASSERT(textureEnv && textureEnv->fields().size() == 2);
+-                    for (const TField *subfield : textureEnv->fields())
++                    ASSERT(textureEnv && textureEnv->fields().size() >= 2);
++                    for (size_t fieldIndex = 0; fieldIndex < 2; ++fieldIndex)
+                     {
++                        const TField *subfield = textureEnv->fields()[fieldIndex];
+                         const Name name = mIdGen.createNewName({field->name(), subfield->name()});
+                         TType &type     = *new TType(*subfield->type());
+                         ASSERT(!type.isArray());
+@@ -605,6 +607,7 @@ class UpdatePipelineFunctions : private TIntermRebuild
+     PipelineFunctionEnv mEnv;
+     const TFunction *mFuncOriginalToModified;
+     const TFunction *mFuncModifiedToOriginal;
++    const DriverUniformMetal &mDriverUniforms;
+ 
+   public:
+     static bool ThreadPipeline(TCompiler &compiler,
+@@ -616,11 +619,12 @@ class UpdatePipelineFunctions : private TIntermRebuild
+                                IdGen &idGen,
+                                SymbolEnv &symbolEnv,
+                                const TFunction *funcOriginalToModified,
+-                               const TFunction *funcModifiedToOriginal)
++                               const TFunction *funcModifiedToOriginal,
++                               const DriverUniformMetal &driverUniforms)
+     {
+         UpdatePipelineFunctions self(compiler, pipeline, pipelineFunctions, pipelineStruct,
+                                      pipelineMainLocalVar, idGen, symbolEnv, funcOriginalToModified,
+-                                     funcModifiedToOriginal);
++                                     funcModifiedToOriginal, driverUniforms);
+         if (!self.rebuildRoot(root))
+         {
+             return false;
+@@ -637,7 +641,8 @@ class UpdatePipelineFunctions : private TIntermRebuild
+                             IdGen &idGen,
+                             SymbolEnv &symbolEnv,
+                             const TFunction *funcOriginalToModified,
+-                            const TFunction *funcModifiedToOriginal)
++                            const TFunction *funcModifiedToOriginal,
++                            const DriverUniformMetal &driverUniforms)
+         : TIntermRebuild(compiler, false, true),
+           mPipeline(pipeline),
+           mPipelineStruct(pipelineStruct),
+@@ -651,7 +656,8 @@ class UpdatePipelineFunctions : private TIntermRebuild
+                pipelineStruct,
+                mPipelineMainLocalVar),
+           mFuncOriginalToModified(funcOriginalToModified),
+-          mFuncModifiedToOriginal(funcModifiedToOriginal)
++          mFuncModifiedToOriginal(funcModifiedToOriginal),
++          mDriverUniforms(driverUniforms)
+     {
+         ASSERT(mPipelineStruct.isTotallyFull());
+     }
+@@ -890,6 +896,30 @@ class UpdatePipelineFunctions : private TIntermRebuild
+ 
+                         newBody->appendStatement(mkAssign(textureField, textureParam));
+                         newBody->appendStatement(mkAssign(samplerField, samplerParam));
++                        if (env.getType().getStruct()->fields().size() == 4)
++                        {
++                            TIntermTyped &textureIndexField =
++                                AccessField(AccessIndex(*env.deepCopy(), index),
++                                            Name("textureIndex", SymbolType::BuiltIn));
++                            // Resolve the binding during emission, after images and all entry-point
++                            // parameters have been assigned their actual Metal texture slots.
++                            TIntermTyped *textureBinding = &mSymbolEnv.callFunctionOverload(
++                                Name("textureBindingIndex"), textureIndexField.getType(),
++                                *new TIntermSequence{new TIntermSymbol(&textureParam)});
++                            if (index && *index != 0)
++                            {
++                                textureBinding = new TIntermBinary(
++                                    TOperator::EOpAdd, textureBinding, CreateUIntNode(*index));
++                            }
++                            newBody->appendStatement(new TIntermBinary(
++                                TOperator::EOpAssign, &textureIndexField, textureBinding));
++                            TIntermTyped &maskField =
++                                AccessField(AccessIndex(*env.deepCopy(), index),
++                                            Name("fixedDepthTextureMask", SymbolType::BuiltIn));
++                            auto *mask = mDriverUniforms.getShadowSamplerMaskField();
++                            newBody->appendStatement(
++                                new TIntermBinary(TOperator::EOpAssign, &maskField, mask));
++                        }
+                     };
+ 
+                     TIntermTyped &env = AccessField(*mPipelineMainLocalVar.internal, Name(*field));
+@@ -1002,7 +1032,8 @@ bool RewritePipeline(TCompiler &compiler,
+                      const Pipeline &pipeline,
+                      SymbolEnv &symbolEnv,
+                      const std::vector<sh::ShaderVariable> *variableInfo,
+-                     PipelineScoped<TStructure> &outStruct)
++                     PipelineScoped<TStructure> &outStruct,
++                     const DriverUniformMetal &driverUniforms)
+ {
+     ASSERT(outStruct.isTotallyEmpty());
+ 
+@@ -1027,9 +1058,10 @@ bool RewritePipeline(TCompiler &compiler,
+     auto pipelineMainLocalVar =
+         CreatePipelineMainLocalVar(symbolTable, pipeline, psi.pipelineStruct);
+ 
+-    if (!UpdatePipelineFunctions::ThreadPipeline(
+-            compiler, root, pipeline, pipelineFunctions, psi.pipelineStruct, pipelineMainLocalVar,
+-            idGen, symbolEnv, psi.funcOriginalToModified, psi.funcModifiedToOriginal))
++    if (!UpdatePipelineFunctions::ThreadPipeline(compiler, root, pipeline, pipelineFunctions,
++                                                 psi.pipelineStruct, pipelineMainLocalVar, idGen,
++                                                 symbolEnv, psi.funcOriginalToModified,
++                                                 psi.funcModifiedToOriginal, driverUniforms))
+     {
+         return false;
+     }
+@@ -1059,7 +1091,7 @@ bool sh::RewritePipelines(TCompiler &compiler,
+                           const std::vector<sh::ShaderVariable> &inputVaryings,
+                           const std::vector<sh::ShaderVariable> &outputVaryings,
+                           IdGen &idGen,
+-                          DriverUniform &angleUniformsGlobalInstanceVar,
++                          DriverUniformMetal &angleUniformsGlobalInstanceVar,
+                           SymbolEnv &symbolEnv,
+                           PipelineStructs &outStructs)
+ {
+@@ -1104,7 +1136,7 @@ bool sh::RewritePipelines(TCompiler &compiler,
+ 
+         Pipeline pipeline{info.pipelineType, info.globalInstanceVar};
+         if (!RewritePipeline(compiler, root, idGen, pipeline, symbolEnv, info.variableInfo,
+-                             info.outStruct))
++                             info.outStruct, angleUniformsGlobalInstanceVar))
+         {
+             return false;
+         }
+diff --git a/src/compiler/translator/msl/RewritePipelines.h b/src/compiler/translator/msl/RewritePipelines.h
+index 94f5651..9292952 100644
+--- a/src/compiler/translator/msl/RewritePipelines.h
++++ b/src/compiler/translator/msl/RewritePipelines.h
+@@ -15,7 +15,7 @@
+ 
+ namespace sh
+ {
+-class DriverUniform;
++class DriverUniformMetal;
+ 
+ // This rewrites all pipelines.
+ //
+@@ -37,7 +37,7 @@ class DriverUniform;
+                                     const std::vector<sh::ShaderVariable> &inputVaryings,
+                                     const std::vector<sh::ShaderVariable> &outputVariables,
+                                     IdGen &idGen,
+-                                    DriverUniform &angleUniformsGlobalInstanceVar,
++                                    DriverUniformMetal &angleUniformsGlobalInstanceVar,
+                                     SymbolEnv &symbolEnv,
+                                     PipelineStructs &outStructs);
+ 
+diff --git a/src/compiler/translator/msl/SymbolEnv.cpp b/src/compiler/translator/msl/SymbolEnv.cpp
+index 4ffc53e..4674bba 100644
+--- a/src/compiler/translator/msl/SymbolEnv.cpp
++++ b/src/compiler/translator/msl/SymbolEnv.cpp
+@@ -400,12 +400,20 @@ const TStructure &SymbolEnv::getTextureEnv(TBasicType samplerType)
+         markAsPointer(*sampler, AddressSpace::Thread);
+ 
+         std::string envName;
+-        envName += "TextureEnv<";
++        envName += IsShadowSampler(samplerType) ? "ShadowTextureEnv<" : "TextureEnv<";
+         envName += GetTextureTypeName(samplerType).rawName().data();
+         envName += ">";
+ 
+-        env = &newStructure(Name(envName, SymbolType::AngleInternal),
+-                            *new TFieldList{texture, sampler});
++        auto *fields = new TFieldList{texture, sampler};
++        if (IsShadowSampler(samplerType))
++        {
++            fields->push_back(new TField(new TType(EbtUInt), ImmutableString("textureIndex"),
++                                         kNoSourceLoc, SymbolType::BuiltIn));
++            fields->push_back(new TField(new TType(EbtUInt),
++                                         ImmutableString("fixedDepthTextureMask"), kNoSourceLoc,
++                                         SymbolType::BuiltIn));
++        }
++        env = &newStructure(Name(envName, SymbolType::AngleInternal), *fields);
+     }
+     return *env;
+ }
+diff --git a/src/libANGLE/renderer/metal/ContextMtl.h b/src/libANGLE/renderer/metal/ContextMtl.h
+index cee7a27..f708a5e 100644
+--- a/src/libANGLE/renderer/metal/ContextMtl.h
++++ b/src/libANGLE/renderer/metal/ContextMtl.h
+@@ -527,6 +527,7 @@ class ContextMtl : public ContextImpl, public mtl::Context
+     angle::Result handleDirtyDriverUniforms(const gl::Context *context,
+                                             GLint drawCallFirstVertex,
+                                             uint32_t verticesPerInstance);
++    ANGLE_NOINLINE void handleDirtyShadowSamplerUniforms();
+     angle::Result fillDriverXFBUniforms(GLint drawCallFirstVertex,
+                                         uint32_t verticesPerInstance,
+                                         uint32_t skippedInstances);
+@@ -562,6 +563,7 @@ class ContextMtl : public ContextImpl, public mtl::Context
+         DIRTY_BIT_UNIFORM_BUFFERS_BINDING,
+         DIRTY_BIT_RASTERIZER_DISCARD,
+         DIRTY_BIT_VARIABLE_RASTERIZATION_RATE,
++        DIRTY_BIT_SHADOW_SAMPLER_UNIFORMS,
+ 
+         DIRTY_BIT_INVALID,
+         DIRTY_BIT_MAX = DIRTY_BIT_INVALID,
+@@ -584,7 +586,7 @@ class ContextMtl : public ContextImpl, public mtl::Context
+         int32_t xfbVerticesPerInstance;
+         uint32_t coverageMask;  // Metal specific
+         uint32_t opaqueZero;    // Always 0; prevents Metal/LLVM from eliding index clamps
+-        uint32_t unused2;
++        uint32_t fixedDepthTextureMask;
+     };
+     static_assert(sizeof(DriverUniforms) % (sizeof(uint32_t) * 4) == 0,
+                   "DriverUniforms should be 16 bytes aligned");
+@@ -651,6 +653,7 @@ class ContextMtl : public ContextImpl, public mtl::Context
+     mtl::TextureRef mDummyXFBRenderTexture;
+ 
+     DriverUniforms mDriverUniforms;
++    gl::ShaderMap<uint32_t> mFixedDepthTextureMasks{};
+ 
+     DefaultAttribute mDefaultAttributes[mtl::kMaxVertexAttribs];
+ 
+@@ -665,6 +668,8 @@ class ContextMtl : public ContextImpl, public mtl::Context
+ 
+     mtl::BufferRef mOcclusionQueryResultBuffer;
+     bool mOcclusionQueryIsEnabledInRenderPass{false};
++    gl::ShaderBitSet mShadowSamplerUniformsDirty;
++    gl::ShaderBitSet mDynamicShadowSamplerMasks;
+ };
+ 
+ }  // namespace rx
+diff --git a/src/libANGLE/renderer/metal/ContextMtl.mm b/src/libANGLE/renderer/metal/ContextMtl.mm
+index c8b729c..c8e8f7f 100644
+--- a/src/libANGLE/renderer/metal/ContextMtl.mm
++++ b/src/libANGLE/renderer/metal/ContextMtl.mm
+@@ -2674,6 +2674,9 @@ angle::Result ContextMtl::setupDrawImpl(const gl::Context *context,
+             case DIRTY_BIT_VARIABLE_RASTERIZATION_RATE:
+                 mRenderEncoder.setRasterizationRateMap(getState().privateState().isVariableRasterizationRateEnabled() ? mRasterizationRateMap : nil);
+                 break;
++            case DIRTY_BIT_SHADOW_SAMPLER_UNIFORMS:
++                handleDirtyShadowSamplerUniforms();
++                break;
+             default:
+                 UNREACHABLE();
+                 break;
+@@ -2686,6 +2689,7 @@ angle::Result ContextMtl::setupDrawImpl(const gl::Context *context,
+         // update XFB related uniforms
+         ANGLE_TRY(
+             fillDriverXFBUniforms(firstVertex, vertexOrIndexCount, /** skippedInstances */ 0));
++        mDriverUniforms.fixedDepthTextureMask = mFixedDepthTextureMasks[gl::ShaderType::Vertex];
+         mRenderEncoder.setVertexData(mDriverUniforms, mtl::kDriverUniformsBindingIndex);
+     }
+ 
+@@ -2784,9 +2788,42 @@ angle::Result ContextMtl::handleDirtyActiveTextures(const gl::Context *context)
+     const gl::ActiveTexturesCache &textures     = glState.getActiveTexturesCache();
+     const gl::ActiveTextureMask &activeTextures = executable->getActiveSamplersMask();
+ 
++    const bool hasShadowSamplers = mExecutable->hasShadowSamplers();
++    gl::ActiveTextureMask fixedDepthTextureUnits;
+     for (size_t textureUnit : activeTextures)
+     {
+         ANGLE_TRY(ensureTextureStorageCreated(context, textures[textureUnit]));
++        if (hasShadowSamplers && textures[textureUnit] &&
++            mtl::GetImpl(textures[textureUnit])->requiresDepthReferenceClamp())
++        {
++            fixedDepthTextureUnits.set(textureUnit);
++        }
++    }
++
++    if (hasShadowSamplers &&
++        (fixedDepthTextureUnits.any() || mExecutable->hasClampedDepthSamplers()))
++    {
++        mExecutable->updateShadowSamplerCompareModes(fixedDepthTextureUnits);
++    }
++
++    if (hasShadowSamplers)
++    {
++        const auto &dynamicMasks = mExecutable->getDynamicShadowSamplerMasks();
++        if (dynamicMasks != mDynamicShadowSamplerMasks)
++        {
++            mDynamicShadowSamplerMasks = dynamicMasks;
++            invalidateRenderPipeline();
++        }
++        for (gl::ShaderType shaderType : gl::kAllGLES2ShaderTypes)
++        {
++            const uint32_t mask = mExecutable->getShadowSamplerCompareMask(shaderType);
++            if (mask != mFixedDepthTextureMasks[shaderType])
++            {
++                mFixedDepthTextureMasks[shaderType] = mask;
++                mShadowSamplerUniformsDirty.set(shaderType);
++                mDirtyBits.set(DIRTY_BIT_SHADOW_SAMPLER_UNIFORMS);
++            }
++        }
+     }
+ 
+     for (size_t imageUnit : executable->getActiveImagesMask())
+@@ -2812,6 +2849,24 @@ angle::Result ContextMtl::handleDirtyDefaultAttribs(const gl::Context *context)
+     return angle::Result::Continue;
+ }
+ 
++void ContextMtl::handleDirtyShadowSamplerUniforms()
++{
++    if (!mDirtyBits.test(DIRTY_BIT_DRIVER_UNIFORMS))
++    {
++        if (mShadowSamplerUniformsDirty[gl::ShaderType::Vertex])
++        {
++            mDriverUniforms.fixedDepthTextureMask = mFixedDepthTextureMasks[gl::ShaderType::Vertex];
++            mRenderEncoder.setVertexData(mDriverUniforms, mtl::kDriverUniformsBindingIndex);
++        }
++        if (mShadowSamplerUniformsDirty[gl::ShaderType::Fragment])
++        {
++            mDriverUniforms.fixedDepthTextureMask = mFixedDepthTextureMasks[gl::ShaderType::Fragment];
++            mRenderEncoder.setFragmentData(mDriverUniforms, mtl::kDriverUniformsBindingIndex);
++        }
++    }
++    mShadowSamplerUniformsDirty.reset();
++}
++
+ angle::Result ContextMtl::handleDirtyDriverUniforms(const gl::Context *context,
+                                                     GLint drawCallFirstVertex,
+                                                     uint32_t verticesPerInstance)
+@@ -2874,7 +2929,9 @@ angle::Result ContextMtl::handleDirtyDriverUniforms(const gl::Context *context,
+         fillDriverXFBUniforms(drawCallFirstVertex, verticesPerInstance, /** skippedInstances */ 0));
+ 
+     ASSERT(mRenderEncoder.valid());
++    mDriverUniforms.fixedDepthTextureMask = mFixedDepthTextureMasks[gl::ShaderType::Fragment];
+     mRenderEncoder.setFragmentData(mDriverUniforms, mtl::kDriverUniformsBindingIndex);
++    mDriverUniforms.fixedDepthTextureMask = mFixedDepthTextureMasks[gl::ShaderType::Vertex];
+     mRenderEncoder.setVertexData(mDriverUniforms, mtl::kDriverUniformsBindingIndex);
+ 
+     return angle::Result::Continue;
+diff --git a/src/libANGLE/renderer/metal/ProgramExecutableMtl.h b/src/libANGLE/renderer/metal/ProgramExecutableMtl.h
+index 2d239d8..31a1c32 100644
+--- a/src/libANGLE/renderer/metal/ProgramExecutableMtl.h
++++ b/src/libANGLE/renderer/metal/ProgramExecutableMtl.h
+@@ -189,6 +189,25 @@ class ProgramExecutableMtl : public ProgramExecutableImpl
+                             bool forceTexturesSetting,
+                             bool uniformBuffersDirty);
+ 
++    bool updateShadowSamplerCompareModes(const gl::ActiveTextureMask &fixedDepthTextureUnits)
++    {
++        if (!mShadowSamplerBindingsDirty && fixedDepthTextureUnits == mFixedDepthTextureUnits)
++        {
++            return false;
++        }
++        return updateShadowSamplerCompareModesImpl(fixedDepthTextureUnits);
++    }
++    bool hasShadowSamplers() const { return mHasShadowSamplers; }
++    bool hasClampedDepthSamplers() const { return mHasClampedDepthSamplers; }
++    uint32_t getShadowSamplerCompareMask(gl::ShaderType shaderType) const
++    {
++        return mShadowSamplerCompareMasks[shaderType];
++    }
++    const gl::ShaderBitSet &getDynamicShadowSamplerMasks() const
++    {
++        return mDynamicShadowSamplerMasks;
++    }
++
+   private:
+     friend class ProgramMtl;
+ 
+@@ -229,10 +248,15 @@ class ProgramExecutableMtl : public ProgramExecutableImpl
+ 
+     mtl::BufferPool *getBufferPool(ContextMtl *context, gl::ShaderType shaderType);
+ 
++    ANGLE_NOINLINE angle::Result setupDrawPipeline(ContextMtl *context,
++                                                   mtl::RenderCommandEncoder *cmdEncoder,
++                                                   const mtl::RenderPipelineDesc &pipelineDesc);
++
+     angle::Result getSpecializedShader(ContextMtl *context,
+                                        gl::ShaderType shaderType,
+                                        const mtl::RenderPipelineDesc &renderPipelineDesc,
+                                        id<MTLFunction> *shaderOut);
++    bool updateShadowSamplerCompareModesImpl(const gl::ActiveTextureMask &fixedDepthTextureUnits);
+ 
+     angle::Result commitUniforms(ContextMtl *context, mtl::RenderCommandEncoder *cmdEncoder);
+     angle::Result updateTextures(const gl::Context *glContext,
+@@ -255,6 +279,12 @@ class ProgramExecutableMtl : public ProgramExecutableImpl
+                                                          gl::ShaderType shaderType);
+ 
+     bool mProgramHasFlatAttributes;
++    bool mHasShadowSamplers          = false;
++    bool mHasClampedDepthSamplers    = false;
++    bool mShadowSamplerBindingsDirty = true;
++    gl::ShaderBitSet mShadowSamplerMasksInitialized;
++    gl::ShaderBitSet mDynamicShadowSamplerMasks;
++    gl::ShaderBitSet mDynamicShaderVariants;
+ 
+     gl::ShaderMap<DefaultUniformBlockMtl> mDefaultUniformBlocks;
+     std::unordered_map<std::string, UBOConversionInfo> mUniformBlockConversions;
+@@ -294,6 +324,9 @@ class ProgramExecutableMtl : public ProgramExecutableImpl
+     // A unique ID to identify this program executable across its lifetime. It's guaranteed that
+     // there is no duplicated ID ever even if the program is deleted.
+     Serial mProgramSerialId;
++
++    gl::ActiveTextureMask mFixedDepthTextureUnits;
++    gl::ShaderMap<uint32_t> mShadowSamplerCompareMasks = {};
+ };
+ 
+ angle::Result CreateMslShaderLib(mtl::Context *context,
+diff --git a/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm b/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm
+index ee1f190..36f04dd 100644
+--- a/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm
++++ b/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm
+@@ -428,6 +428,7 @@ void ProgramExecutableMtl::reset(ContextMtl *context)
+     {
+         mMslShaderTranslateInfo[shaderType].reset();
+         mCurrentShaderVariants[shaderType] = nullptr;
++        mShadowSamplerCompareMasks[shaderType] = 0;
+     }
+     mMslXfbOnlyVertexShaderInfo.reset();
+ 
+@@ -440,6 +441,11 @@ void ProgramExecutableMtl::reset(ContextMtl *context)
+         var.reset(context);
+     }
+ 
++    mHasClampedDepthSamplers = false;
++    mShadowSamplerMasksInitialized.reset();
++    mDynamicShadowSamplerMasks.reset();
++    mDynamicShaderVariants.reset();
++
+     for (gl::ShaderType shaderType : gl::kAllGLES2ShaderTypes)
+     {
+         if (mDefaultUniformBufferPools[shaderType])
+@@ -788,6 +794,13 @@ angle::Result ProgramExecutableMtl::resizeDefaultUniformBlocksMemory(
+     mtl::Context *context,
+     const gl::ShaderMap<size_t> &requiredBufferSize)
+ {
++    const auto &uniforms = mExecutable->getUniforms();
++    mHasShadowSamplers   = std::any_of(uniforms.begin(), uniforms.end(), [](const auto &uniform) {
++        return uniform.getUniformTypeInfo().samplerFormat == gl::SamplerFormat::Shadow;
++    });
++    mShadowSamplerBindingsDirty = true;
++    mFixedDepthTextureUnits.reset();
++
+     for (gl::ShaderType shaderType : gl::kAllGLES2ShaderTypes)
+     {
+         if (requiredBufferSize[shaderType] > 0)
+@@ -899,36 +912,7 @@ angle::Result ProgramExecutableMtl::setupDraw(const gl::Context *glContext,
+ 
+     if (pipelineDescChanged)
+     {
+-        id<MTLFunction> vertexShader = nil;
+-        ANGLE_TRY(
+-            getSpecializedShader(context, gl::ShaderType::Vertex, pipelineDesc, &vertexShader));
+-
+-        id<MTLFunction> fragmentShader = nil;
+-        ANGLE_TRY(
+-            getSpecializedShader(context, gl::ShaderType::Fragment, pipelineDesc, &fragmentShader));
+-
+-        angle::ObjCPtr<id<MTLRenderPipelineState>> pipelineState;
+-        ANGLE_TRY(context->getPipelineCache().getRenderPipeline(
+-            context, vertexShader, fragmentShader, pipelineDesc, &pipelineState));
+-
+-        cmdEncoder->setRenderPipelineState(pipelineState);
+-
+-        // We need to rebind uniform buffers & textures also
+-        mDefaultUniformBlocksDirty.set();
+-        mSamplerBindingsDirty.set();
+-
+-        // Cache current shader variant references for easier querying.
+-        mCurrentShaderVariants[gl::ShaderType::Vertex] =
+-            &mVertexShaderVariants[pipelineDesc.getRasterizationType()];
+-
+-        const bool multisampledRendering = pipelineDesc.outputDescriptor.getRasterSampleCount() > 1;
+-        const bool allowFragDepthWrite =
+-            pipelineDesc.outputDescriptor.getDepthAttachmentPixelFormat() != MTLPixelFormatInvalid;
+-        mCurrentShaderVariants[gl::ShaderType::Fragment] =
+-            pipelineDesc.rasterizationEnabled()
+-                ? &mFragmentShaderVariants[PipelineParametersToFragmentShaderVariantIndex(
+-                      multisampledRendering, allowFragDepthWrite)]
+-                : nullptr;
++        ANGLE_TRY(setupDrawPipeline(context, cmdEncoder, pipelineDesc));
+     }
+ 
+     ANGLE_TRY(commitUniforms(context, cmdEncoder));
+@@ -947,6 +931,84 @@ angle::Result ProgramExecutableMtl::setupDraw(const gl::Context *glContext,
+     return angle::Result::Continue;
+ }
+ 
++angle::Result ProgramExecutableMtl::setupDrawPipeline(ContextMtl *context,
++                                                      mtl::RenderCommandEncoder *cmdEncoder,
++                                                      const mtl::RenderPipelineDesc &pipelineDesc)
++{
++    id<MTLFunction> vertexShader = nil;
++    ANGLE_TRY(getSpecializedShader(context, gl::ShaderType::Vertex, pipelineDesc, &vertexShader));
++    id<MTLFunction> fragmentShader = nil;
++    ANGLE_TRY(
++        getSpecializedShader(context, gl::ShaderType::Fragment, pipelineDesc, &fragmentShader));
++    angle::ObjCPtr<id<MTLRenderPipelineState>> pipelineState;
++    ANGLE_TRY(context->getPipelineCache().getRenderPipeline(context, vertexShader, fragmentShader,
++                                                            pipelineDesc, &pipelineState));
++    cmdEncoder->setRenderPipelineState(pipelineState);
++    mDefaultUniformBlocksDirty.set();
++    mSamplerBindingsDirty.set();
++    mCurrentShaderVariants[gl::ShaderType::Vertex] =
++        &mVertexShaderVariants[pipelineDesc.getRasterizationType()];
++    const bool multisampledRendering = pipelineDesc.outputDescriptor.getRasterSampleCount() > 1;
++    const bool allowFragDepthWrite =
++        pipelineDesc.outputDescriptor.getDepthAttachmentPixelFormat() != MTLPixelFormatInvalid;
++    mCurrentShaderVariants[gl::ShaderType::Fragment] =
++        pipelineDesc.rasterizationEnabled()
++            ? &mFragmentShaderVariants[PipelineParametersToFragmentShaderVariantIndex(
++                  multisampledRendering, allowFragDepthWrite)]
++            : nullptr;
++    return angle::Result::Continue;
++}
++
++bool ProgramExecutableMtl::updateShadowSamplerCompareModesImpl(
++    const gl::ActiveTextureMask &fixedDepthTextureUnits)
++{
++    mShadowSamplerBindingsDirty = false;
++    mFixedDepthTextureUnits     = fixedDepthTextureUnits;
++
++    bool changed                 = false;
++    bool hasClampedDepthSamplers = false;
++    for (gl::ShaderType shaderType : gl::kAllGLES2ShaderTypes)
++    {
++        uint32_t mask        = 0;
++        const auto &bindings = mExecutable->getSamplerBindings();
++        for (size_t samplerIndex = 0; samplerIndex < bindings.size(); ++samplerIndex)
++        {
++            const gl::SamplerBinding &binding = bindings[samplerIndex];
++            const uint32_t textureBinding     = mMslShaderTranslateInfo[shaderType]
++                                                    .actualSamplerBindings[samplerIndex]
++                                                    .textureBinding;
++            if (binding.format != gl::SamplerFormat::Shadow ||
++                textureBinding >= mtl::kMaxShaderSamplers)
++            {
++                continue;
++            }
++
++            for (uint32_t element = 0; element < binding.textureUnitsCount; ++element)
++            {
++                const GLuint unit =
++                    binding.getTextureUnit(mExecutable->getSamplerBoundTextureUnits(), element);
++                if (fixedDepthTextureUnits.test(unit))
++                {
++                    ASSERT(textureBinding + element < 32);
++                    mask |= uint32_t{1} << (textureBinding + element);
++                }
++            }
++        }
++        if (mask != mShadowSamplerCompareMasks[shaderType])
++        {
++            changed = true;
++            if (mShadowSamplerMasksInitialized[shaderType])
++            {
++                mDynamicShadowSamplerMasks.set(shaderType);
++            }
++        }
++        mShadowSamplerCompareMasks[shaderType] = mask;
++        hasClampedDepthSamplers |= mask != 0;
++    }
++    mHasClampedDepthSamplers = hasClampedDepthSamplers;
++    return changed;
++}
++
+ angle::Result ProgramExecutableMtl::getSpecializedShader(
+     ContextMtl *context,
+     gl::ShaderType shaderType,
+@@ -955,6 +1017,28 @@ angle::Result ProgramExecutableMtl::getSpecializedShader(
+ {
+     static_assert(YES == 1, "YES should have value of 1");
+ 
++    const bool dynamicDepthMask = mDynamicShadowSamplerMasks.test(shaderType);
++    if (dynamicDepthMask && !mDynamicShaderVariants[shaderType])
++    {
++        // A stage changes to uniform-driven clamping at most once, avoiding repeated PSO switches.
++        if (shaderType == gl::ShaderType::Vertex)
++        {
++            for (auto &variant : mVertexShaderVariants)
++            {
++                variant.reset(context);
++            }
++        }
++        else
++        {
++            for (auto &variant : mFragmentShaderVariants)
++            {
++                variant.reset(context);
++            }
++        }
++        mDynamicShaderVariants.set(shaderType);
++    }
++    mShadowSamplerMasksInitialized.set(shaderType);
++
+     mtl::TranslatedShaderInfo *translatedMslInfo = &mMslShaderTranslateInfo[shaderType];
+     ProgramShaderObjVariantMtl *shaderVariant;
+     angle::ObjCPtr<MTLFunctionConstantValues> funcConstants;
+@@ -1041,6 +1125,12 @@ angle::Result ProgramExecutableMtl::getSpecializedShader(
+         UNREACHABLE();
+         return angle::Result::Stop;
+     }
++    [funcConstants setConstantValue:&mShadowSamplerCompareMasks[shaderType]
++                               type:MTLDataTypeUInt
++                           withName:@"ANGLEFixedDepthTextureMask"];
++    [funcConstants setConstantValue:&dynamicDepthMask
++                               type:MTLDataTypeBool
++                           withName:@"ANGLEUseDynamicDepthTextureMask"];
+     ANGLE_TRY(CreateMslShader(context, translatedMslInfo->metalLibrary, SHADER_ENTRY_NAME,
+                               funcConstants.get(), &shaderVariant->metalShader));
+ 
+@@ -1493,6 +1583,7 @@ void ProgramExecutableMtl::setUniformImpl(GLint location,
+     {
+         // Sampler binding has changed.
+         mSamplerBindingsDirty.set();
++        mShadowSamplerBindingsDirty = true;
+         return;
+     }
+ 
+diff --git a/src/libANGLE/renderer/metal/TextureMtl.h b/src/libANGLE/renderer/metal/TextureMtl.h
+index 446f81d..c5c717c 100644
+--- a/src/libANGLE/renderer/metal/TextureMtl.h
++++ b/src/libANGLE/renderer/metal/TextureMtl.h
+@@ -173,6 +173,7 @@ class TextureMtl : public TextureImpl
+     angle::Result ensureNativeStorageCreated(const gl::Context *context,
+                                              bool keepImages,
+                                              ImageMipLevels mipLevels);
++    bool requiresDepthReferenceClamp() const { return mRequiresDepthReferenceClamp; }
+ 
+     angle::Result bindToShader(const gl::Context *context,
+                                mtl::RenderCommandEncoder *cmdEncoder,
+@@ -190,6 +191,7 @@ class TextureMtl : public TextureImpl
+                                     GLenum format);
+ 
+   private:
++    void updateDepthReferenceClamp(const mtl::Format &format);
+     void deallocateNativeStorage(bool keepImages, bool keepSamplerStateAndFormat = false);
+     angle::Result createNativeStorage(const gl::Context *context,
+                                       gl::TextureType type,
+@@ -358,6 +360,7 @@ class TextureMtl : public TextureImpl
+ 
+     // Number of slices
+     uint32_t mSlices = 1;
++    bool mRequiresDepthReferenceClamp = false;
+ 
+     // Stored images array defined by glTexImage/glCopy*.
+     // Once the images array is complete, they will be transferred to real texture object.
+diff --git a/src/libANGLE/renderer/metal/TextureMtl.mm b/src/libANGLE/renderer/metal/TextureMtl.mm
+index e60b91e..63f6cea 100644
+--- a/src/libANGLE/renderer/metal/TextureMtl.mm
++++ b/src/libANGLE/renderer/metal/TextureMtl.mm
+@@ -882,6 +882,13 @@ void TextureMtl::onDestroy(const gl::Context *context)
+     mBoundSurface = nullptr;
+ }
+ 
++void TextureMtl::updateDepthReferenceClamp(const mtl::Format &format)
++{
++    const angle::Format &intended = format.intendedAngleFormat();
++    mRequiresDepthReferenceClamp  = intended.depthBits > 0 && intended.componentType != GL_FLOAT &&
++                                    format.actualAngleFormat().componentType == GL_FLOAT;
++}
++
+ void TextureMtl::deallocateNativeStorage(bool keepImages, bool keepSamplerStateAndFormat)
+ {
+ 
+@@ -897,6 +904,7 @@ void TextureMtl::deallocateNativeStorage(bool keepImages, bool keepSamplerStateA
+     }
+ 
+     mNativeTextureStorage       = nullptr;
++    mRequiresDepthReferenceClamp = false;
+     mViewFromBaseToMaxLevel     = nullptr;
+     mSwizzleStencilSamplingView = nullptr;
+ 
+@@ -1110,6 +1118,7 @@ angle::Result TextureMtl::createNativeStorage(const gl::Context *context,
+             std::move(nativeTextureStorage), /*baseGLLevel=*/mState.getEffectiveBaseLevel(),
+             format);
+     }
++    updateDepthReferenceClamp(format);
+     ANGLE_TRY(initializeNowIfNeeded(context, format, *mNativeTextureStorage));
+ 
+     ANGLE_TRY(createViewFromBaseToMaxLevel());
+@@ -1705,6 +1714,7 @@ angle::Result TextureMtl::setEGLImageTarget(const gl::Context *context,
+ 
+     mNativeTextureStorage = std::make_unique<NativeTextureWrapperWithViewSupport>(
+         imageMtl->getTexture(), /*baseGLLevel=*/0, imageFormat);
++    updateDepthReferenceClamp(imageFormat);
+ 
+     mSlices = mNativeTextureStorage->cubeFacesOrArrayLength();
+ 
+@@ -1879,6 +1889,7 @@ angle::Result TextureMtl::bindTexImage(const gl::Context *context, egl::Surface
+     mtl::Format pbufferFormat = pBuffer->getColorFormat();
+     mNativeTextureStorage     = std::make_unique<NativeTextureWrapperWithViewSupport>(
+         pBuffer->getColorTexture(), /*baseGLLevel=*/0, pbufferFormat);
++    updateDepthReferenceClamp(pbufferFormat);
+     mSlices = mNativeTextureStorage->cubeFacesOrArrayLength();
+ 
+     ANGLE_TRY(ensureSamplerStateCreated(context));
+diff --git a/src/tests/gl_tests/PixelLocalStorageTest.cpp b/src/tests/gl_tests/PixelLocalStorageTest.cpp
+index efc7286..90eb20b 100644
+--- a/src/tests/gl_tests/PixelLocalStorageTest.cpp
++++ b/src/tests/gl_tests/PixelLocalStorageTest.cpp
+@@ -640,6 +640,78 @@ TEST_P(PixelLocalStorageTest, ImplementationDependentLimits)
+                 MAX_COMBINED_DRAW_BUFFERS_AND_PIXEL_LOCAL_STORAGE_PLANES);
+ }
+ 
++// Shadow clamp masks must use Metal texture slots, including preceding PLS images and samplers.
++TEST_P(PixelLocalStorageTest, ShadowSamplerReferenceClamping)
++{
++    ANGLE_SKIP_TEST_IF(!IsMetal());
++    ANGLE_SKIP_TEST_IF(!IsGLExtensionEnabled("GL_ANGLE_shader_pixel_local_storage"));
++
++    mProgram.compile(R"(
++    layout(binding=0, rgba8) uniform highp pixelLocalANGLE plane;
++    uniform highp sampler2D aColor[2];
++    uniform highp sampler2DShadow zDepth[2];
++    void main()
++    {
++        vec3 coord = vec3(color.xy, aux1.x);
++        pixelLocalStoreANGLE(plane, vec4(texture(zDepth[0], coord),
++                                        texture(zDepth[1], coord),
++                                        texture(aColor[0], color.xy).r,
++                                        texture(aColor[1], color.xy).a) * aux2);
++    })");
++    const GLint colorUnits[] = {0, 2};
++    const GLint depthUnits[] = {1, 3};
++    glUniform1iv(glGetUniformLocation(mProgram, "aColor"), 2, colorUnits);
++    glUniform1iv(glGetUniformLocation(mProgram, "zDepth"), 2, depthUnits);
++
++    GLTexture colorTexture;
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, colorTexture);
++    const GLColor white = GLColor::white;
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glActiveTexture(GL_TEXTURE2);
++    glBindTexture(GL_TEXTURE_2D, colorTexture);
++
++    GLTexture fixedDepth, floatDepth;
++    GLFramebuffer depthFBO;
++    auto allocateDepth = [&](GLuint texture, GLenum format, GLint unit) {
++        glActiveTexture(GL_TEXTURE0 + unit);
++        glBindTexture(GL_TEXTURE_2D, texture);
++        glTexStorage2D(GL_TEXTURE_2D, 1, format, 1, 1);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
++        glBindFramebuffer(GL_FRAMEBUFFER, depthFBO);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, texture, 0);
++        glDrawBuffers(0, nullptr);
++        glReadBuffer(GL_NONE);
++        ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
++        glClearDepthf(1.0f);
++        glClear(GL_DEPTH_BUFFER_BIT);
++    };
++    allocateDepth(fixedDepth, GL_DEPTH_COMPONENT24, 1);
++    allocateDepth(floatDepth, GL_DEPTH_COMPONENT32F, 3);
++
++    glActiveTexture(GL_TEXTURE0);
++    PLSTestTexture result(GL_RGBA8);
++    glBindTexture(GL_TEXTURE_2D, colorTexture);
++    GLFramebuffer fbo;
++    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++    glFramebufferTexturePixelLocalStorageANGLE(0, result, 0, 0, GL_NONE);
++    glViewport(0, 0, W, H);
++    glDrawBuffers(0, nullptr);
++    ASSERT_GL_NO_ERROR();
++
++    glBeginPixelLocalStorageANGLE(1, GLenumArray({GL_LOAD_OP_ZERO_ANGLE}));
++    mProgram.drawBoxes({{FULLSCREEN, {0.5f, 0.5f, 0, 0}, {1.25f, 0, 0, 0}, {1, 1, 1, 1}}});
++    glEndPixelLocalStorageANGLE(1, GLenumArray({GL_STORE_OP_STORE_ANGLE}));
++    ASSERT_GL_NO_ERROR();
++
++    attachTexture2DToScratchFBO(result);
++    EXPECT_PIXEL_RECT_EQ(0, 0, W, H, GLColor(255, 0, 255, 255));
++}
++
+ // Verify that rgba8, rgba8i, and rgba8ui pixel local storage behaves as specified.
+ void PixelLocalStorageTest::doRGBA8Test(CoherencyMode coherencyMode)
+ {
+diff --git a/src/tests/gl_tests/ShadowSamplerFunctionsTest.cpp b/src/tests/gl_tests/ShadowSamplerFunctionsTest.cpp
+index 594b472..b6d4fad 100644
+--- a/src/tests/gl_tests/ShadowSamplerFunctionsTest.cpp
++++ b/src/tests/gl_tests/ShadowSamplerFunctionsTest.cpp
+@@ -313,6 +313,8 @@ class ShadowSamplerFunctionTestBase : public ANGLETest<ShadowSamplerFunctionVari
+         setConfigAlphaBits(8);
+     }
+ 
++    void testDepthReferenceClamping(GLenum target);
++
+     GLuint mPrg = 0;
+ };
+ 
+@@ -680,6 +682,111 @@ TEST_P(ShadowSamplerFunctionTexture2DTest, Test)
+     }
+ }
+ 
++// Fixed-point depth references must be clamped, including when backed by float depth storage.
++void ShadowSamplerFunctionTestBase::testDepthReferenceClamping(GLenum target)
++{
++    const GLint refLocation = glGetUniformLocation(mPrg, "dRef");
++
++    GLFramebuffer framebuffer;
++    constexpr GLenum formats[]   = {GL_DEPTH_COMPONENT24,  GL_DEPTH_COMPONENT32F,
++                                    GL_DEPTH24_STENCIL8,   GL_DEPTH_COMPONENT16,
++                                    GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT24};
++    constexpr float references[] = {-0.25f, 0.0f, 1.0f, 1.25f};
++    for (GLenum format : formats)
++    {
++        GLTexture texture;
++        glBindTexture(target, texture);
++        if (target == GL_TEXTURE_2D_ARRAY)
++        {
++            glTexStorage3D(target, 1, format, 4, 4, 2);
++        }
++        else
++        {
++            glTexStorage2D(target, 1, format, 4, 4);
++        }
++        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, 0);
++        glTexParameteri(target, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
++
++        for (float depth : {0.0f, 1.0f})
++        {
++            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++            glDrawBuffers(0, nullptr);
++            glReadBuffer(GL_NONE);
++            glClearDepthf(depth);
++            const int imageCount =
++                target == GL_TEXTURE_CUBE_MAP ? 6 : (target == GL_TEXTURE_2D_ARRAY ? 2 : 1);
++            for (int image = 0; image < imageCount; ++image)
++            {
++                if (target == GL_TEXTURE_2D_ARRAY)
++                {
++                    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, texture, 0,
++                                              image);
++                }
++                else
++                {
++                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
++                                           target == GL_TEXTURE_CUBE_MAP
++                                               ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + image
++                                               : target,
++                                           texture, 0);
++                }
++                ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
++                glClear(GL_DEPTH_BUFFER_BIT);
++            }
++            glBindFramebuffer(GL_FRAMEBUFFER, 0);
++
++            const GLenum compareFunc = depth == 0.0f ? GL_GEQUAL : GL_LEQUAL;
++            glTexParameteri(target, GL_TEXTURE_COMPARE_FUNC, compareFunc);
++            for (float reference : references)
++            {
++                glUniform1f(refLocation, reference);
++                drawQuad(mPrg, essl3_shaders::PositionAttrib(), 0.0f);
++                const float comparedReference = format == GL_DEPTH_COMPONENT32F
++                                                    ? reference
++                                                    : std::max(0.0f, std::min(reference, 1.0f));
++                EXPECT_PIXEL_COLOR_EQ(
++                    4, 4,
++                    Compare(comparedReference, depth, compareFunc) ? GLColor::green : GLColor::blue)
++                    << "format " << format << ", depth " << depth << ", reference " << reference;
++                ASSERT_GL_NO_ERROR();
++            }
++        }
++    }
++}
++
++TEST_P(ShadowSamplerFunctionTexture2DTest, DepthReferenceClamping)
++{
++    FunctionType function;
++    bool mipmapped;
++    ParseShadowSamplerFunctionVariationsTestParams(GetParam(), &function, &mipmapped);
++    setupProgram2D(function, true);
++    testDepthReferenceClamping(GL_TEXTURE_2D);
++}
++
++TEST_P(ShadowSamplerFunctionTexture2DArrayTest, DepthReferenceClamping)
++{
++    FunctionType function;
++    bool mipmapped;
++    ParseShadowSamplerFunctionVariationsTestParams(GetParam(), &function, &mipmapped);
++    ANGLE_SKIP_TEST_IF(RequiresExtensionFor2DArray(function) &&
++                       !IsGLExtensionEnabled("GL_EXT_texture_shadow_lod"));
++    setupProgram2DArray(function, true);
++    testDepthReferenceClamping(GL_TEXTURE_2D_ARRAY);
++}
++
++TEST_P(ShadowSamplerFunctionTextureCubeTest, DepthReferenceClamping)
++{
++    FunctionType function;
++    bool mipmapped;
++    ParseShadowSamplerFunctionVariationsTestParams(GetParam(), &function, &mipmapped);
++    ANGLE_SKIP_TEST_IF(RequiresExtensionForCube(function) &&
++                       !IsGLExtensionEnabled("GL_EXT_texture_shadow_lod"));
++    setupProgramCube(function, true);
++    testDepthReferenceClamping(GL_TEXTURE_CUBE_MAP);
++}
++
+ // Test TEXTURE_2D_ARRAY with shadow samplers
+ TEST_P(ShadowSamplerFunctionTexture2DArrayTest, Test)
+ {
+@@ -1021,6 +1128,218 @@ TEST_P(ShadowSamplerFunctionTextureCubeArrayTest, Test)
+     }
+ }
+ 
++class ShadowSamplerBindingTest : public ANGLETest<>
++{
++  protected:
++    ShadowSamplerBindingTest()
++    {
++        setWindowWidth(8);
++        setWindowHeight(8);
++        setConfigRedBits(8);
++        setConfigGreenBits(8);
++        setConfigBlueBits(8);
++        setConfigAlphaBits(8);
++    }
++
++    void testTextureSize(GLenum target)
++    {
++        std::string fs = R"(#version 300 es
++precision highp float;
++uniform int queryLevel;
++uniform ivec2 expectedSize;
++out vec4 fragColor;
++uniform highp )";
++        fs += target == GL_TEXTURE_2D ? "sampler2DShadow" : "samplerCubeShadow";
++        fs += R"( depth;
++void main()
++{
++    fragColor = all(equal(textureSize(depth, queryLevel), expectedSize))
++                    ? vec4(0, 1, 0, 1) : vec4(1, 0, 0, 1);
++}
++)";
++        ANGLE_GL_PROGRAM(program, essl3_shaders::vs::Simple(), fs.c_str());
++        glUseProgram(program);
++
++        const GLint height = target == GL_TEXTURE_2D ? 4 : 8;
++        GLTexture texture;
++        glBindTexture(target, texture);
++        glTexStorage2D(target, 4, GL_DEPTH_COMPONENT24, 8, height);
++        glTexParameteri(target, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
++        glUniform1i(glGetUniformLocation(program, "depth"), 0);
++
++        for (GLint level = 0; level < 4; ++level)
++        {
++            glUniform1i(glGetUniformLocation(program, "queryLevel"), level);
++            glUniform2i(glGetUniformLocation(program, "expectedSize"), std::max(1, 8 >> level),
++                        std::max(1, height >> level));
++            drawQuad(program, essl3_shaders::PositionAttrib(), 0.0f);
++            EXPECT_PIXEL_COLOR_EQ(4, 4, GLColor::green);
++            ASSERT_GL_NO_ERROR();
++        }
++    }
++
++    void testMixedDepthSamplers(bool vertexStage, bool reloadBinary = false)
++    {
++        const char *sampling = R"(
++uniform highp sampler2DShadow depth[2];
++uniform highp sampler2D color;
++float lookup(highp sampler2DShadow s) {
++    return texture(s, vec3(0.5, 0.5, 1.25));
++}
++vec4 sampleTextures() {
++    return vec4(lookup(depth[0]), lookup(depth[1]), texture(color, vec2(0.5)).r, 1.0);
++}
++)";
++        std::string vs       = "#version 300 es\nprecision highp float;\n";
++        std::string fs       = vs;
++        if (vertexStage)
++        {
++            vs += sampling;
++        }
++        else
++        {
++            fs += sampling;
++        }
++        vs +=
++            "in vec4 position;\nout vec4 result;\nvoid main() { gl_Position = position; result = ";
++        vs += vertexStage ? "sampleTextures(); }\n" : "vec4(0.0); }\n";
++        fs += "in vec4 result;\nout vec4 fragColor;\nvoid main() { fragColor = ";
++        fs += vertexStage ? "result; }\n" : "sampleTextures(); }\n";
++        ANGLE_GL_PROGRAM(linkedProgram, vs.c_str(), fs.c_str());
++        GLProgram binaryProgram;
++        GLuint program = linkedProgram;
++        if (reloadBinary)
++        {
++            GLint length = 0;
++            glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &length);
++            ASSERT_GT(length, 0);
++            std::vector<uint8_t> binary(length);
++            GLenum format;
++            glGetProgramBinary(program, length, nullptr, &format, binary.data());
++            glProgramBinary(binaryProgram, format, binary.data(), length);
++            GLint linked = GL_FALSE;
++            glGetProgramiv(binaryProgram, GL_LINK_STATUS, &linked);
++            ASSERT_EQ(linked, GL_TRUE);
++            program = binaryProgram;
++        }
++        glUseProgram(program);
++
++        GLTexture fixedDepth, floatDepth, color;
++        glActiveTexture(GL_TEXTURE0);
++        glBindTexture(GL_TEXTURE_2D, color);
++        const GLColor white = GLColor::white;
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glUniform1i(glGetUniformLocation(program, "color"), 0);
++
++        GLFramebuffer framebuffer;
++        auto allocateDepth = [&](GLuint texture, GLenum format, GLuint unit) {
++            glActiveTexture(GL_TEXTURE0 + unit);
++            glBindTexture(GL_TEXTURE_2D, texture);
++            glTexImage2D(GL_TEXTURE_2D, 0, format, 1, 1, 0, GL_DEPTH_COMPONENT,
++                         format == GL_DEPTH_COMPONENT32F ? GL_FLOAT : GL_UNSIGNED_INT, nullptr);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
++            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, texture, 0);
++            glDrawBuffers(0, nullptr);
++            glReadBuffer(GL_NONE);
++            ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
++            glClearDepthf(1.0f);
++            glClear(GL_DEPTH_BUFFER_BIT);
++            glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        };
++        allocateDepth(fixedDepth, GL_DEPTH_COMPONENT24, 1);
++        allocateDepth(floatDepth, GL_DEPTH_COMPONENT32F, 3);
++
++        auto expect = [&](const GLColor &expected) {
++            drawQuad(program, "position", 0.0f);
++            EXPECT_PIXEL_COLOR_EQ(4, 4, expected);
++            ASSERT_GL_NO_ERROR();
++        };
++        const GLint location = glGetUniformLocation(program, "depth");
++        const GLint units[]  = {1, 3};
++        glUniform1iv(location, 2, units);
++        expect(GLColor(255, 0, 255, 255));
++
++        const GLint swappedUnits[] = {3, 1};
++        ANGLE_GL_PROGRAM(otherProgram, vs.c_str(), fs.c_str());
++        glUseProgram(otherProgram);
++        glUniform1i(glGetUniformLocation(otherProgram, "color"), 0);
++        glUniform1iv(glGetUniformLocation(otherProgram, "depth"), 2, swappedUnits);
++        for (int repeat = 0; repeat < 3; ++repeat)
++        {
++            glUseProgram(otherProgram);
++            drawQuad(otherProgram, "position", 0.0f);
++            EXPECT_PIXEL_COLOR_EQ(4, 4, GLColor(0, 255, 255, 255));
++            glUseProgram(program);
++            expect(GLColor(255, 0, 255, 255));
++        }
++
++        glUniform1iv(location, 2, swappedUnits);
++        expect(GLColor(0, 255, 255, 255));
++
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, floatDepth);
++        glActiveTexture(GL_TEXTURE3);
++        glBindTexture(GL_TEXTURE_2D, fixedDepth);
++        expect(GLColor(255, 0, 255, 255));
++
++        allocateDepth(fixedDepth, GL_DEPTH_COMPONENT32F, 3);
++        expect(GLColor::blue);
++        allocateDepth(fixedDepth, GL_DEPTH_COMPONENT24, 3);
++        expect(GLColor(255, 0, 255, 255));
++
++        glTexImage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, 1, 1, 0, GL_DEPTH_COMPONENT, GL_FLOAT,
++                     nullptr);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 1);
++        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, fixedDepth, 1);
++        ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
++        glClearDepthf(1.0f);
++        glClear(GL_DEPTH_BUFFER_BIT);
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        expect(GLColor::blue);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
++        expect(GLColor(255, 0, 255, 255));
++
++        allocateDepth(color, GL_DEPTH_COMPONENT24, 0);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
++        expect(GLColor(255, 0, 255, 255));
++        allocateDepth(fixedDepth, GL_DEPTH_COMPONENT32F, 3);
++        expect(GLColor::blue);
++    }
++};
++
++TEST_P(ShadowSamplerBindingTest, MixedDepthSamplersFragment)
++{
++    testMixedDepthSamplers(false);
++}
++
++TEST_P(ShadowSamplerBindingTest, TextureSize2DShadow)
++{
++    testTextureSize(GL_TEXTURE_2D);
++}
++
++TEST_P(ShadowSamplerBindingTest, TextureSizeCubeShadow)
++{
++    testTextureSize(GL_TEXTURE_CUBE_MAP);
++}
++
++TEST_P(ShadowSamplerBindingTest, MixedDepthSamplersVertex)
++{
++    testMixedDepthSamplers(true);
++}
++
++TEST_P(ShadowSamplerBindingTest, MixedDepthSamplersProgramBinary)
++{
++    testMixedDepthSamplers(false, true);
++}
++
++ANGLE_INSTANTIATE_TEST(ShadowSamplerBindingTest, ES3_METAL());
++
+ constexpr FunctionType kTexture2DFunctionTypes[] = {
+     FunctionType::Texture,           FunctionType::TextureBias,
+     FunctionType::TextureOffset,     FunctionType::TextureOffsetBias,
