@@ -80,6 +80,22 @@ echo "Apply Metal shadow reference clamp"
 git apply ../angle.shadow-reference-clamp.patch --ignore-whitespace --whitespace=nowarn
 check_success
 
+echo "Apply Metal EGL colorspace and floating-point surface support"
+git apply ../angle.metal-colorspace.patch --ignore-whitespace --whitespace=nowarn
+check_success
+
+echo "Apply Metal barycentric derivative helper workaround"
+git apply ../angle.shader-barycentric.patch --ignore-whitespace --whitespace=nowarn
+check_success
+
+echo "Apply Metal staging buffer pool for small texture uploads"
+git apply ../angle.texture-staging.patch --ignore-whitespace --whitespace=nowarn
+check_success
+
+echo "Apply Metal MSAA sample mask optimization"
+git apply ../angle.msaa-sample-mask.patch --ignore-whitespace --whitespace=nowarn
+check_success
+
 cd build
 echo "Apply Apple chromium build patch"
 git apply ../../chromium.build.apple.patch --ignore-whitespace --whitespace=nowarn

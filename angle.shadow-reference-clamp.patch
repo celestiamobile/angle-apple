@@ -27,37 +27,36 @@ base-level changes, ordinary depth sampling, shadow texture-size queries,
 image-backed pixel local storage, and program-binary loading.
 
 diff --git a/src/compiler/translator/msl/DriverUniformMetal.cpp b/src/compiler/translator/msl/DriverUniformMetal.cpp
-index 85a71f7947..4a7260b5c3 100644
+index b61382b..75b0baf 100644
 --- a/src/compiler/translator/msl/DriverUniformMetal.cpp
 +++ b/src/compiler/translator/msl/DriverUniformMetal.cpp
-@@ -65,4 +65,10 @@ TIntermTyped *DriverUniformMetal::getCoverageMaskField() const
-     return createDriverUniformRef(kCoverageMask);
+@@ -73,4 +73,9 @@ TIntermTyped *DriverUniformMetal::getOpaqueZeroField() const
+     return createDriverUniformRef(kOpaqueZero);
  }
  
-+TIntermTyped *DriverUniformMetal::getShadowSamplerMasksField() const
++TIntermTyped *DriverUniformMetal::getShadowSamplerMaskField() const
 +{
-+    // Reuse padding without changing the driver-uniform ABI or non-shadow shader source.
 +    return createDriverUniformRef(kUnused);
 +}
 +
  }  // namespace sh
 diff --git a/src/compiler/translator/msl/DriverUniformMetal.h b/src/compiler/translator/msl/DriverUniformMetal.h
-index 638a83f53c..c602d56917 100644
+index 68d0d59..0fe6470 100644
 --- a/src/compiler/translator/msl/DriverUniformMetal.h
 +++ b/src/compiler/translator/msl/DriverUniformMetal.h
-@@ -25,6 +25,7 @@ class DriverUniformMetal : public DriverUniformExtended
-     ~DriverUniformMetal() override {}
+@@ -26,6 +26,7 @@ class DriverUniformMetal : public DriverUniformExtended
  
      TIntermTyped *getCoverageMaskField() const;
-+    TIntermTyped *getShadowSamplerMasksField() const;
+     TIntermTyped *getOpaqueZeroField() const;
++    TIntermTyped *getShadowSamplerMaskField() const;
  
    protected:
      TFieldList *createUniformFields(TSymbolTable *symbolTable) override;
 diff --git a/src/compiler/translator/msl/EmitMetal.cpp b/src/compiler/translator/msl/EmitMetal.cpp
-index b410544a5b..a9ec760b33 100644
+index 451467d..3b62ea4 100644
 --- a/src/compiler/translator/msl/EmitMetal.cpp
 +++ b/src/compiler/translator/msl/EmitMetal.cpp
-@@ -2348,6 +2348,18 @@ bool GenMetalTraverser::visitAggregate(Visit, TIntermAggregate *aggregateNode)
+@@ -2360,6 +2360,18 @@ bool GenMetalTraverser::visitAggregate(Visit, TIntermAggregate *aggregateNode)
              case TOperator::EOpCallInternalRawFunction:
              {
                  const TFunction &func = *aggregateNode->getFunction();
@@ -77,10 +76,10 @@ index b410544a5b..a9ec760b33 100644
                  //'@' symbol in name specifices a macro substitution marker.
                  if (!func.name().contains("@"))
 diff --git a/src/compiler/translator/msl/ProgramPrelude.cpp b/src/compiler/translator/msl/ProgramPrelude.cpp
-index 810fcfba36..fd13e47aa2 100644
+index 5850160..6c0f94e 100644
 --- a/src/compiler/translator/msl/ProgramPrelude.cpp
 +++ b/src/compiler/translator/msl/ProgramPrelude.cpp
-@@ -175,6 +175,7 @@ class ProgramPrelude : public TIntermTraverser
+@@ -176,6 +176,7 @@ class ProgramPrelude : public TIntermTraverser
      void castMatrix();
      void functionConstants();
      void textureEnv();
@@ -88,7 +87,7 @@ index 810fcfba36..fd13e47aa2 100644
      void texelFetch_2D();
      void texelFetch_3D();
      void texelFetch_2DArray();
-@@ -284,6 +285,7 @@ class ProgramPrelude : public TIntermTraverser
+@@ -285,6 +286,7 @@ class ProgramPrelude : public TIntermTraverser
      void textureProjOffsetBias_2DShadow();
      void textureProjOffsetBias_3D();
      void textureSize_2D();
@@ -96,7 +95,7 @@ index 810fcfba36..fd13e47aa2 100644
      void textureSize_3D();
      void textureSize_2DArray();
      void textureSize_2DArrayShadow();
-@@ -1337,6 +1339,30 @@ struct ANGLE_TextureEnv
+@@ -1359,6 +1361,30 @@ struct ANGLE_TextureEnv
  };
  )")
  
@@ -127,7 +126,7 @@ index 810fcfba36..fd13e47aa2 100644
  PROGRAM_PRELUDE_DECLARE(functionConstants,
                          R"(
  #define ANGLE_RASTERIZATION_DISCARD_INDEX     0
-@@ -1547,71 +1573,71 @@ ANGLE_ALWAYS_INLINE auto ANGLE_texture(
+@@ -1569,71 +1595,71 @@ ANGLE_ALWAYS_INLINE auto ANGLE_texture(
  PROGRAM_PRELUDE_DECLARE(texture_2DShadow,
                          R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_texture(
@@ -217,7 +216,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(texture2D,
                          R"(
-@@ -1933,69 +1959,69 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureGrad_2DShadow,
+@@ -1955,69 +1981,69 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureGrad_2DShadow,
                                 mAllowSamplerCompareGradient,
                                 R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
@@ -300,7 +299,7 @@ index 810fcfba36..fd13e47aa2 100644
      metal::float4 const coord,
      metal::float3 const dPdx,
      metal::float3 const dPdy)
-@@ -2009,10 +2035,10 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
+@@ -2031,10 +2057,10 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGrad(
      const float4 d = (float4(dQdx.xy, dQdy.xy) - (Q.xy / Q.z).xyxy * float4(dQdx.zz, dQdy.zz)) / Q.z;
      const float dim = float(env.texture->get_width(0));
      const float lod = -1.0 + 0.5 * metal::log2(dim * dim * metal::max(metal::length_squared(d.xy), metal::length_squared(d.zw)));
@@ -313,7 +312,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureGradOffset_2D,
                          R"(
-@@ -2063,18 +2089,18 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureGradOffset_2DShadow,
+@@ -2085,18 +2111,18 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureGradOffset_2DShadow,
                                 mAllowSamplerCompareGradient,
                                 R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
@@ -335,7 +334,7 @@ index 810fcfba36..fd13e47aa2 100644
      metal::float3 const coord,
      metal::float2 const dPdx,
      metal::float2 const dPdy,
-@@ -2082,27 +2108,27 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
+@@ -2104,27 +2130,27 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
  {
      const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
      const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
@@ -368,7 +367,7 @@ index 810fcfba36..fd13e47aa2 100644
      metal::float4 const coord,
      metal::float2 const dPdx,
      metal::float2 const dPdy,
-@@ -2110,10 +2136,10 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
+@@ -2132,10 +2158,10 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureGradOffset(
  {
      const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
      const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
@@ -381,7 +380,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureLod_2D,
                          R"(
-@@ -2157,14 +2183,14 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLod(
+@@ -2179,14 +2205,14 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLod(
  PROGRAM_PRELUDE_DECLARE(textureLod_2DShadow,
                          R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureLod(
@@ -399,7 +398,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureLod_2DArray,
                          R"(
-@@ -2182,26 +2208,26 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLod(
+@@ -2204,26 +2230,26 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLod(
  PROGRAM_PRELUDE_DECLARE(textureLod_CubeShadow,
                          R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureLod(
@@ -432,7 +431,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureLodOffset_2D,
                          R"(
-@@ -2234,15 +2260,15 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLodOffset(
+@@ -2256,15 +2282,15 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLodOffset(
  PROGRAM_PRELUDE_DECLARE(textureLodOffset_2DShadow,
                          R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureLodOffset(
@@ -451,7 +450,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureLodOffset_2DArray,
                          R"(
-@@ -2261,15 +2287,15 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLodOffset(
+@@ -2283,15 +2309,15 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureLodOffset(
  PROGRAM_PRELUDE_DECLARE(textureLodOffset_2DArrayShadow,
                          R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureLodOffset(
@@ -470,7 +469,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureOffset_2D,
                          R"(
-@@ -2355,52 +2381,52 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureOffset(
+@@ -2377,52 +2403,52 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureOffset(
  PROGRAM_PRELUDE_DECLARE(textureOffset_2DShadow,
                          R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureOffset(
@@ -535,7 +534,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureProj_2D_float3,
                          R"(
-@@ -2480,25 +2506,25 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProj(
+@@ -2502,25 +2528,25 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProj(
  PROGRAM_PRELUDE_DECLARE(textureProj_2DShadow,
                          R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureProj(
@@ -567,7 +566,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureProjGrad_2D_float3,
                          R"(
-@@ -2532,27 +2558,27 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureProjGrad_2DShadow,
+@@ -2554,27 +2580,27 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureProjGrad_2DShadow,
                                 mAllowSamplerCompareGradient,
                                 R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGrad(
@@ -600,7 +599,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureProjGrad_3D,
                          R"(
-@@ -2602,18 +2628,18 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureProjGradOffset_2DShadow,
+@@ -2624,18 +2650,18 @@ PROGRAM_PRELUDE_DECLARE_SELECT(textureProjGradOffset_2DShadow,
                                 mAllowSamplerCompareGradient,
                                 R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGradOffset(
@@ -622,7 +621,7 @@ index 810fcfba36..fd13e47aa2 100644
      metal::float4 const coord,
      metal::float2 const dPdx,
      metal::float2 const dPdy,
-@@ -2621,10 +2647,10 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGradOffset(
+@@ -2643,10 +2669,10 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjGradOffset(
  {
      const float2 dims = float2(env.texture->get_width(0), env.texture->get_height(0));
      const float lod = 0.5 * metal::log2(metal::max(metal::length_squared(dPdx * dims), metal::length_squared(dPdy * dims)));
@@ -635,7 +634,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureProjGradOffset_3D,
                          R"(
-@@ -2670,14 +2696,14 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjLod(
+@@ -2692,14 +2718,14 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjLod(
  PROGRAM_PRELUDE_DECLARE(textureProjLod_2DShadow,
                          R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureProjLod(
@@ -653,7 +652,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureProjLod_3D,
                          R"(
-@@ -2723,15 +2749,15 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjLodOffset(
+@@ -2745,15 +2771,15 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjLodOffset(
  PROGRAM_PRELUDE_DECLARE(textureProjLodOffset_2DShadow,
                          R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureProjLodOffset(
@@ -672,7 +671,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureProjLodOffset_3D,
                          R"(
-@@ -2831,27 +2857,27 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjOffset(
+@@ -2853,27 +2879,27 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureProjOffset(
  PROGRAM_PRELUDE_DECLARE(textureProjOffset_2DShadow,
                          R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureProjOffset(
@@ -706,7 +705,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureSize_2D,
                          R"(
-@@ -2865,6 +2891,18 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureSize(
+@@ -2887,6 +2913,18 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureSize(
  )",
                          textureEnv())
  
@@ -725,7 +724,7 @@ index 810fcfba36..fd13e47aa2 100644
  PROGRAM_PRELUDE_DECLARE(textureSize_3D,
                          R"(
  template <typename T>
-@@ -2892,13 +2930,13 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureSize(
+@@ -2914,13 +2952,13 @@ ANGLE_ALWAYS_INLINE auto ANGLE_textureSize(
  PROGRAM_PRELUDE_DECLARE(textureSize_2DArrayShadow,
                          R"(
  ANGLE_ALWAYS_INLINE auto ANGLE_textureSize(
@@ -741,7 +740,7 @@ index 810fcfba36..fd13e47aa2 100644
  
  PROGRAM_PRELUDE_DECLARE(textureSize_2DMS,
                          R"(
-@@ -3463,12 +3501,15 @@ ProgramPrelude::FuncToEmitter ProgramPrelude::BuildFuncToEmitter()
+@@ -3485,12 +3523,15 @@ ProgramPrelude::FuncToEmitter ProgramPrelude::BuildFuncToEmitter()
                  return pp.textureSize_2DArray();
              case EbtSampler2DArrayShadow:
                  return pp.textureSize_2DArrayShadow();
@@ -758,7 +757,7 @@ index 810fcfba36..fd13e47aa2 100644
                  return pp.textureSize_2D();
          }
      });
-@@ -3987,6 +4028,10 @@ void ProgramPrelude::visitVariable(const Name &name, const TType &type)
+@@ -4009,6 +4050,10 @@ void ProgramPrelude::visitVariable(const Name &name, const TType &type)
          {
              textureEnv();
          }
@@ -770,7 +769,7 @@ index 810fcfba36..fd13e47aa2 100644
      else
      {
 diff --git a/src/compiler/translator/msl/RewritePipelines.cpp b/src/compiler/translator/msl/RewritePipelines.cpp
-index d45be1a2f4..31ca45c01c 100644
+index d45be1a..0507a68 100644
 --- a/src/compiler/translator/msl/RewritePipelines.cpp
 +++ b/src/compiler/translator/msl/RewritePipelines.cpp
 @@ -11,6 +11,7 @@
@@ -837,7 +836,7 @@ index d45be1a2f4..31ca45c01c 100644
      {
          ASSERT(mPipelineStruct.isTotallyFull());
      }
-@@ -890,6 +896,32 @@ class UpdatePipelineFunctions : private TIntermRebuild
+@@ -890,6 +896,30 @@ class UpdatePipelineFunctions : private TIntermRebuild
  
                          newBody->appendStatement(mkAssign(textureField, textureParam));
                          newBody->appendStatement(mkAssign(samplerField, samplerParam));
@@ -861,16 +860,14 @@ index d45be1a2f4..31ca45c01c 100644
 +                            TIntermTyped &maskField =
 +                                AccessField(AccessIndex(*env.deepCopy(), index),
 +                                            Name("fixedDepthTextureMask", SymbolType::BuiltIn));
-+                            auto *mask = new TIntermSwizzle(
-+                                mDriverUniforms.getShadowSamplerMasksField(),
-+                                {mCompiler.getShaderType() == GL_VERTEX_SHADER ? 0u : 1u});
++                            auto *mask = mDriverUniforms.getShadowSamplerMaskField();
 +                            newBody->appendStatement(
 +                                new TIntermBinary(TOperator::EOpAssign, &maskField, mask));
 +                        }
                      };
  
                      TIntermTyped &env = AccessField(*mPipelineMainLocalVar.internal, Name(*field));
-@@ -1002,7 +1034,8 @@ bool RewritePipeline(TCompiler &compiler,
+@@ -1002,7 +1032,8 @@ bool RewritePipeline(TCompiler &compiler,
                       const Pipeline &pipeline,
                       SymbolEnv &symbolEnv,
                       const std::vector<sh::ShaderVariable> *variableInfo,
@@ -880,7 +877,7 @@ index d45be1a2f4..31ca45c01c 100644
  {
      ASSERT(outStruct.isTotallyEmpty());
  
-@@ -1027,9 +1060,10 @@ bool RewritePipeline(TCompiler &compiler,
+@@ -1027,9 +1058,10 @@ bool RewritePipeline(TCompiler &compiler,
      auto pipelineMainLocalVar =
          CreatePipelineMainLocalVar(symbolTable, pipeline, psi.pipelineStruct);
  
@@ -894,7 +891,7 @@ index d45be1a2f4..31ca45c01c 100644
      {
          return false;
      }
-@@ -1059,7 +1093,7 @@ bool sh::RewritePipelines(TCompiler &compiler,
+@@ -1059,7 +1091,7 @@ bool sh::RewritePipelines(TCompiler &compiler,
                            const std::vector<sh::ShaderVariable> &inputVaryings,
                            const std::vector<sh::ShaderVariable> &outputVaryings,
                            IdGen &idGen,
@@ -903,7 +900,7 @@ index d45be1a2f4..31ca45c01c 100644
                            SymbolEnv &symbolEnv,
                            PipelineStructs &outStructs)
  {
-@@ -1104,7 +1138,7 @@ bool sh::RewritePipelines(TCompiler &compiler,
+@@ -1104,7 +1136,7 @@ bool sh::RewritePipelines(TCompiler &compiler,
  
          Pipeline pipeline{info.pipelineType, info.globalInstanceVar};
          if (!RewritePipeline(compiler, root, idGen, pipeline, symbolEnv, info.variableInfo,
@@ -913,7 +910,7 @@ index d45be1a2f4..31ca45c01c 100644
              return false;
          }
 diff --git a/src/compiler/translator/msl/RewritePipelines.h b/src/compiler/translator/msl/RewritePipelines.h
-index 94f56511f2..9292952579 100644
+index 94f5651..9292952 100644
 --- a/src/compiler/translator/msl/RewritePipelines.h
 +++ b/src/compiler/translator/msl/RewritePipelines.h
 @@ -15,7 +15,7 @@
@@ -935,7 +932,7 @@ index 94f56511f2..9292952579 100644
                                      PipelineStructs &outStructs);
  
 diff --git a/src/compiler/translator/msl/SymbolEnv.cpp b/src/compiler/translator/msl/SymbolEnv.cpp
-index 4ffc53eafe..4674bba85e 100644
+index 4ffc53e..4674bba 100644
 --- a/src/compiler/translator/msl/SymbolEnv.cpp
 +++ b/src/compiler/translator/msl/SymbolEnv.cpp
 @@ -400,12 +400,20 @@ const TStructure &SymbolEnv::getTextureEnv(TBasicType samplerType)
@@ -963,7 +960,7 @@ index 4ffc53eafe..4674bba85e 100644
      return *env;
  }
 diff --git a/src/libANGLE/renderer/metal/ContextMtl.h b/src/libANGLE/renderer/metal/ContextMtl.h
-index 09c1852934..7abd97ea8c 100644
+index cee7a27..f708a5e 100644
 --- a/src/libANGLE/renderer/metal/ContextMtl.h
 +++ b/src/libANGLE/renderer/metal/ContextMtl.h
 @@ -527,6 +527,7 @@ class ContextMtl : public ContextImpl, public mtl::Context
@@ -982,16 +979,24 @@ index 09c1852934..7abd97ea8c 100644
  
          DIRTY_BIT_INVALID,
          DIRTY_BIT_MAX = DIRTY_BIT_INVALID,
-@@ -583,7 +585,7 @@ class ContextMtl : public ContextImpl, public mtl::Context
-         int32_t xfbBufferOffsets[4];
+@@ -584,7 +586,7 @@ class ContextMtl : public ContextImpl, public mtl::Context
          int32_t xfbVerticesPerInstance;
          uint32_t coverageMask;  // Metal specific
--        uint32_t unused2[2];
-+        uint32_t fixedDepthTextureMasks[2];
+         uint32_t opaqueZero;    // Always 0; prevents Metal/LLVM from eliding index clamps
+-        uint32_t unused2;
++        uint32_t fixedDepthTextureMask;
      };
      static_assert(sizeof(DriverUniforms) % (sizeof(uint32_t) * 4) == 0,
                    "DriverUniforms should be 16 bytes aligned");
-@@ -664,6 +666,8 @@ class ContextMtl : public ContextImpl, public mtl::Context
+@@ -651,6 +653,7 @@ class ContextMtl : public ContextImpl, public mtl::Context
+     mtl::TextureRef mDummyXFBRenderTexture;
+ 
+     DriverUniforms mDriverUniforms;
++    gl::ShaderMap<uint32_t> mFixedDepthTextureMasks{};
+ 
+     DefaultAttribute mDefaultAttributes[mtl::kMaxVertexAttribs];
+ 
+@@ -665,6 +668,8 @@ class ContextMtl : public ContextImpl, public mtl::Context
  
      mtl::BufferRef mOcclusionQueryResultBuffer;
      bool mOcclusionQueryIsEnabledInRenderPass{false};
@@ -1001,10 +1006,10 @@ index 09c1852934..7abd97ea8c 100644
  
  }  // namespace rx
 diff --git a/src/libANGLE/renderer/metal/ContextMtl.mm b/src/libANGLE/renderer/metal/ContextMtl.mm
-index 640915486c..92c45a10d7 100644
+index c8b729c..c8e8f7f 100644
 --- a/src/libANGLE/renderer/metal/ContextMtl.mm
 +++ b/src/libANGLE/renderer/metal/ContextMtl.mm
-@@ -2675,6 +2675,9 @@ angle::Result ContextMtl::setupDrawImpl(const gl::Context *context,
+@@ -2674,6 +2674,9 @@ angle::Result ContextMtl::setupDrawImpl(const gl::Context *context,
              case DIRTY_BIT_VARIABLE_RASTERIZATION_RATE:
                  mRenderEncoder.setRasterizationRateMap(getState().privateState().isVariableRasterizationRateEnabled() ? mRasterizationRateMap : nil);
                  break;
@@ -1014,7 +1019,15 @@ index 640915486c..92c45a10d7 100644
              default:
                  UNREACHABLE();
                  break;
-@@ -2785,9 +2788,43 @@ angle::Result ContextMtl::handleDirtyActiveTextures(const gl::Context *context)
+@@ -2686,6 +2689,7 @@ angle::Result ContextMtl::setupDrawImpl(const gl::Context *context,
+         // update XFB related uniforms
+         ANGLE_TRY(
+             fillDriverXFBUniforms(firstVertex, vertexOrIndexCount, /** skippedInstances */ 0));
++        mDriverUniforms.fixedDepthTextureMask = mFixedDepthTextureMasks[gl::ShaderType::Vertex];
+         mRenderEncoder.setVertexData(mDriverUniforms, mtl::kDriverUniformsBindingIndex);
+     }
+ 
+@@ -2784,9 +2788,42 @@ angle::Result ContextMtl::handleDirtyActiveTextures(const gl::Context *context)
      const gl::ActiveTexturesCache &textures     = glState.getActiveTexturesCache();
      const gl::ActiveTextureMask &activeTextures = executable->getActiveSamplersMask();
  
@@ -1046,11 +1059,10 @@ index 640915486c..92c45a10d7 100644
 +        }
 +        for (gl::ShaderType shaderType : gl::kAllGLES2ShaderTypes)
 +        {
-+            const size_t stage  = shaderType == gl::ShaderType::Vertex ? 0 : 1;
 +            const uint32_t mask = mExecutable->getShadowSamplerCompareMask(shaderType);
-+            if (mask != mDriverUniforms.fixedDepthTextureMasks[stage])
++            if (mask != mFixedDepthTextureMasks[shaderType])
 +            {
-+                mDriverUniforms.fixedDepthTextureMasks[stage] = mask;
++                mFixedDepthTextureMasks[shaderType] = mask;
 +                mShadowSamplerUniformsDirty.set(shaderType);
 +                mDirtyBits.set(DIRTY_BIT_SHADOW_SAMPLER_UNIFORMS);
 +            }
@@ -1058,7 +1070,7 @@ index 640915486c..92c45a10d7 100644
      }
  
      for (size_t imageUnit : executable->getActiveImagesMask())
-@@ -2813,6 +2850,22 @@ angle::Result ContextMtl::handleDirtyDefaultAttribs(const gl::Context *context)
+@@ -2812,6 +2849,24 @@ angle::Result ContextMtl::handleDirtyDefaultAttribs(const gl::Context *context)
      return angle::Result::Continue;
  }
  
@@ -1068,10 +1080,12 @@ index 640915486c..92c45a10d7 100644
 +    {
 +        if (mShadowSamplerUniformsDirty[gl::ShaderType::Vertex])
 +        {
++            mDriverUniforms.fixedDepthTextureMask = mFixedDepthTextureMasks[gl::ShaderType::Vertex];
 +            mRenderEncoder.setVertexData(mDriverUniforms, mtl::kDriverUniformsBindingIndex);
 +        }
 +        if (mShadowSamplerUniformsDirty[gl::ShaderType::Fragment])
 +        {
++            mDriverUniforms.fixedDepthTextureMask = mFixedDepthTextureMasks[gl::ShaderType::Fragment];
 +            mRenderEncoder.setFragmentData(mDriverUniforms, mtl::kDriverUniformsBindingIndex);
 +        }
 +    }
@@ -1081,8 +1095,18 @@ index 640915486c..92c45a10d7 100644
  angle::Result ContextMtl::handleDirtyDriverUniforms(const gl::Context *context,
                                                      GLint drawCallFirstVertex,
                                                      uint32_t verticesPerInstance)
+@@ -2874,7 +2929,9 @@ angle::Result ContextMtl::handleDirtyDriverUniforms(const gl::Context *context,
+         fillDriverXFBUniforms(drawCallFirstVertex, verticesPerInstance, /** skippedInstances */ 0));
+ 
+     ASSERT(mRenderEncoder.valid());
++    mDriverUniforms.fixedDepthTextureMask = mFixedDepthTextureMasks[gl::ShaderType::Fragment];
+     mRenderEncoder.setFragmentData(mDriverUniforms, mtl::kDriverUniformsBindingIndex);
++    mDriverUniforms.fixedDepthTextureMask = mFixedDepthTextureMasks[gl::ShaderType::Vertex];
+     mRenderEncoder.setVertexData(mDriverUniforms, mtl::kDriverUniformsBindingIndex);
+ 
+     return angle::Result::Continue;
 diff --git a/src/libANGLE/renderer/metal/ProgramExecutableMtl.h b/src/libANGLE/renderer/metal/ProgramExecutableMtl.h
-index 2d239d8afd..31a1c3292f 100644
+index 2d239d8..31a1c32 100644
 --- a/src/libANGLE/renderer/metal/ProgramExecutableMtl.h
 +++ b/src/libANGLE/renderer/metal/ProgramExecutableMtl.h
 @@ -189,6 +189,25 @@ class ProgramExecutableMtl : public ProgramExecutableImpl
@@ -1151,7 +1175,7 @@ index 2d239d8afd..31a1c3292f 100644
  
  angle::Result CreateMslShaderLib(mtl::Context *context,
 diff --git a/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm b/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm
-index ee1f190f15..36f04ddeeb 100644
+index ee1f190..36f04dd 100644
 --- a/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm
 +++ b/src/libANGLE/renderer/metal/ProgramExecutableMtl.mm
 @@ -428,6 +428,7 @@ void ProgramExecutableMtl::reset(ContextMtl *context)
@@ -1362,7 +1386,7 @@ index ee1f190f15..36f04ddeeb 100644
      }
  
 diff --git a/src/libANGLE/renderer/metal/TextureMtl.h b/src/libANGLE/renderer/metal/TextureMtl.h
-index 446f81d5c9..c5c717c0d6 100644
+index 446f81d..c5c717c 100644
 --- a/src/libANGLE/renderer/metal/TextureMtl.h
 +++ b/src/libANGLE/renderer/metal/TextureMtl.h
 @@ -173,6 +173,7 @@ class TextureMtl : public TextureImpl
@@ -1390,7 +1414,7 @@ index 446f81d5c9..c5c717c0d6 100644
      // Stored images array defined by glTexImage/glCopy*.
      // Once the images array is complete, they will be transferred to real texture object.
 diff --git a/src/libANGLE/renderer/metal/TextureMtl.mm b/src/libANGLE/renderer/metal/TextureMtl.mm
-index e60b91e796..63f6cea921 100644
+index e60b91e..63f6cea 100644
 --- a/src/libANGLE/renderer/metal/TextureMtl.mm
 +++ b/src/libANGLE/renderer/metal/TextureMtl.mm
 @@ -882,6 +882,13 @@ void TextureMtl::onDestroy(const gl::Context *context)
@@ -1440,7 +1464,7 @@ index e60b91e796..63f6cea921 100644
  
      ANGLE_TRY(ensureSamplerStateCreated(context));
 diff --git a/src/tests/gl_tests/PixelLocalStorageTest.cpp b/src/tests/gl_tests/PixelLocalStorageTest.cpp
-index efc72862db..90eb20b210 100644
+index efc7286..90eb20b 100644
 --- a/src/tests/gl_tests/PixelLocalStorageTest.cpp
 +++ b/src/tests/gl_tests/PixelLocalStorageTest.cpp
 @@ -640,6 +640,78 @@ TEST_P(PixelLocalStorageTest, ImplementationDependentLimits)
@@ -1523,7 +1547,7 @@ index efc72862db..90eb20b210 100644
  void PixelLocalStorageTest::doRGBA8Test(CoherencyMode coherencyMode)
  {
 diff --git a/src/tests/gl_tests/ShadowSamplerFunctionsTest.cpp b/src/tests/gl_tests/ShadowSamplerFunctionsTest.cpp
-index 594b472d9e..b6d4fad3bf 100644
+index 594b472..b6d4fad 100644
 --- a/src/tests/gl_tests/ShadowSamplerFunctionsTest.cpp
 +++ b/src/tests/gl_tests/ShadowSamplerFunctionsTest.cpp
 @@ -313,6 +313,8 @@ class ShadowSamplerFunctionTestBase : public ANGLETest<ShadowSamplerFunctionVari

@@ -1,0 +1,127 @@
+diff --git a/src/libANGLE/renderer/metal/ContextMtl.h b/src/libANGLE/renderer/metal/ContextMtl.h
+--- a/src/libANGLE/renderer/metal/ContextMtl.h
++++ b/src/libANGLE/renderer/metal/ContextMtl.h
+@@ -414,6 +414,9 @@ class ContextMtl : public ContextImpl, public mtl::Context
+ 
+     ProvokingVertexHelper &getProvokingVertexHelper() { return mProvokingVertexHelper; }
+ 
++    // The staging buffers of small texture uploads.
++    mtl::BufferPool &getStagingBufferPool() { return mStagingBufferPool; }
++
+     mtl::PipelineCache &getPipelineCache() { return mPipelineCache; }
+ 
+     const angle::ImageLoadContext &getImageLoadContext() const { return mImageLoadContext; }
+@@ -649,6 +652,7 @@ class ContextMtl : public ContextImpl, public mtl::Context
+     mtl::BufferPool mLineLoopIndexBuffer;
+     mtl::BufferPool mLineLoopLastSegmentIndexBuffer;
+     mtl::BufferPool mTriFanIndexBuffer;
++    mtl::BufferPool mStagingBufferPool;
+     // one buffer can be reused for any starting vertex in DrawArrays()
+     mtl::BufferRef mTriFanArraysIndexBuffer;
+ 
+diff --git a/src/libANGLE/renderer/metal/ContextMtl.mm b/src/libANGLE/renderer/metal/ContextMtl.mm
+--- a/src/libANGLE/renderer/metal/ContextMtl.mm
++++ b/src/libANGLE/renderer/metal/ContextMtl.mm
+@@ -241,6 +241,10 @@ GLint GetOwnershipIdentity(const egl::AttributeMap &attribs)
+     mLineLoopLastSegmentIndexBuffer.initialize(
+         this, 2 * sizeof(uint32_t), mtl::kIndexBufferOffsetAlignment,
+         kMaxTriFanLineLoopBuffersPerFrame, mtl::TrackBufferInContext::Yes);
++    // No limit on the number of buffers, since reaching it would wait for the GPU.
++    mStagingBufferPool.initialize(this, mtl::kStagingBufferPoolBufferSize,
++                                  mtl::kStagingBufferPoolAlignment, 0,
++                                  mtl::TrackBufferInContext::Yes);
+ 
+     mContextDevice.set(mDisplay->getMetalDevice());
+ 
+@@ -254,6 +258,7 @@ GLint GetOwnershipIdentity(const egl::AttributeMap &attribs)
+     mTriFanIndexBuffer.destroy(this);
+     mLineLoopIndexBuffer.destroy(this);
+     mLineLoopLastSegmentIndexBuffer.destroy(this);
++    mStagingBufferPool.destroy(this);
+     mOcclusionQueryPool.destroy(this);
+ 
+     mIncompleteTextures.onDestroy(context);
+diff --git a/src/libANGLE/renderer/metal/TextureMtl.mm b/src/libANGLE/renderer/metal/TextureMtl.mm
+--- a/src/libANGLE/renderer/metal/TextureMtl.mm
++++ b/src/libANGLE/renderer/metal/TextureMtl.mm
+@@ -304,11 +304,28 @@ void ConvertDepthStencilData(const MTLSize &regionSize,
+                                                  size_t bytesPer2DImage,
+                                                  size_t *bufferRowPitchOut,
+                                                  size_t *buffer2DImageSizeOut,
+-                                                 mtl::BufferRef *bufferOut)
++                                                 mtl::BufferSlice *bufferOut)
+ {
+     size_t stagingBufferRowPitch    = regionSize.width * textureAngleFormat.pixelBytes;
+     size_t stagingBuffer2DImageSize = stagingBufferRowPitch * regionSize.height;
+     size_t stagingBufferSize        = stagingBuffer2DImageSize * regionSize.depth;
++
++    *bufferRowPitchOut    = stagingBufferRowPitch;
++    *buffer2DImageSizeOut = stagingBuffer2DImageSize;
++
++    // Allocating a buffer for each small upload costs more than copying the data.
++    mtl::BufferPool &pool = contextMtl->getStagingBufferPool();
++    if (stagingBufferSize <= mtl::kStagingBufferPoolMaxAllocationSize &&
++        mtl::kStagingBufferPoolAlignment % textureAngleFormat.pixelBytes == 0)
++    {
++        pool.releaseInFlightBuffers(contextMtl);
++        angle::Span<uint8_t> mappedData;
++        ANGLE_TRY(pool.allocateAndMap(contextMtl, stagingBufferSize, &mappedData, bufferOut));
++        CopyTextureData(regionSize, bytesPerRow, bytesPer2DImage, data, stagingBufferRowPitch,
++                        stagingBuffer2DImageSize, mappedData.data());
++        return pool.commit(contextMtl);
++    }
++
+     mtl::BufferRef stagingBuffer;
+     ANGLE_TRY(mtl::Buffer::MakeBuffer(contextMtl, stagingBufferSize, &stagingBuffer));
+ 
+@@ -318,9 +335,7 @@ void ConvertDepthStencilData(const MTLSize &regionSize,
+ 
+     stagingBuffer->unmap(contextMtl);
+ 
+-    *bufferOut            = stagingBuffer;
+-    *bufferRowPitchOut    = stagingBufferRowPitch;
+-    *buffer2DImageSizeOut = stagingBuffer2DImageSize;
++    *bufferOut = mtl::BufferSlice(stagingBuffer);
+ 
+     return angle::Result::Continue;
+ }
+@@ -535,17 +550,17 @@ void CopyBufferToOriginalTextureIfDstIsAView(ContextMtl *contextMtl,
+ 
+     size_t stagingBufferRowPitch;
+     size_t stagingBuffer2DImageSize;
+-    mtl::BufferRef stagingBuffer;
++    mtl::BufferSlice stagingBuffer;
+     ANGLE_TRY(CopyTextureContentsToStagingBuffer(
+         contextMtl, angleStagingFormat, region.size, data, bytesPerRow, bytesPer2DImage,
+         &stagingBufferRowPitch, &stagingBuffer2DImageSize, &stagingBuffer));
+ 
+-    mtl::BlitCommandEncoder *encoder =
+-        GetBlitCommandEncoderForResources(contextMtl, {stagingBuffer.get(), texture.get()});
++    mtl::BlitCommandEncoder *encoder = GetBlitCommandEncoderForResources(
++        contextMtl, {stagingBuffer.buffer().get(), texture.get()});
+ 
+     CopyBufferToOriginalTextureIfDstIsAView(
+-        contextMtl, encoder, stagingBuffer, 0, stagingBufferRowPitch, stagingBuffer2DImageSize,
+-        region.size, texture, slice, mipmapLevel, region.origin, 0);
++        contextMtl, encoder, stagingBuffer.buffer(), stagingBuffer.offset(), stagingBufferRowPitch,
++        stagingBuffer2DImageSize, region.size, texture, slice, mipmapLevel, region.origin, 0);
+ 
+     return angle::Result::Continue;
+ }
+diff --git a/src/libANGLE/renderer/metal/mtl_common.h b/src/libANGLE/renderer/metal/mtl_common.h
+--- a/src/libANGLE/renderer/metal/mtl_common.h
++++ b/src/libANGLE/renderer/metal/mtl_common.h
+@@ -105,6 +105,13 @@ constexpr uint32_t kMaxShaderXFBs = gl::IMPLEMENTATION_MAX_TRANSFORM_FEEDBACK_SE
+ // for shared memory.
+ constexpr size_t kSharedMemBufferMaxBufSizeHint = 256 * 1024;
+ 
++// Staging copies of texture uploads of up to kStagingBufferPoolMaxAllocationSize bytes come from
++// buffers of kStagingBufferPoolBufferSize bytes, which are reused once the GPU is done with them.
++// The offsets are aligned for every texel size that divides kStagingBufferPoolAlignment.
++constexpr size_t kStagingBufferPoolBufferSize        = 1024 * 1024;
++constexpr size_t kStagingBufferPoolMaxAllocationSize = 256 * 1024;
++constexpr size_t kStagingBufferPoolAlignment         = 16;
++
+ constexpr size_t kDefaultAttributeSize = 4 * sizeof(float);
+ 
+ // Metal limits
