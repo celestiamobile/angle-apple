@@ -1,68 +1,33 @@
 #!/bin/zsh
+set -e
+cd "${0:a:h}"
 
-cd `dirname $0`
+for name in libEGL libGLESv2; do
+  echo "Building XCFramework for $name"
+  args=()
+  for platform in iOS VisionOS TVOS; do
+    framework="$PWD/$platform/arm64/$name.framework"
+    if [[ $name == libEGL && $platform != TVOS ]]; then
+      cp PrivacyInfo.xcprivacy "$framework/"
+    fi
+    args+=(-framework "$framework")
+  done
 
-echo "Cleaning up"
-rm -rf **/Universal
-
-build_xcframwork()
-{
-  echo "Building XCFramework for $1"
-  mkdir -p Mac/Universal
-  cp -a Mac/x64/$1.framework Mac/Universal
-  cp -a Mac/x64/$1.dSYM Mac/Universal
-  lipo -create Mac/arm64/$1.framework/$1 Mac/x64/$1.framework/$1 -o temp
-  lipo -create Mac/arm64/$1.dSYM/Contents/Resources/DWARF/$1 Mac/x64/$1.dSYM/Contents/Resources/DWARF/$1 -o temp.dSYM
-  mv temp Mac/Universal/$1.framework/Versions/A/$1
-  mv temp.dSYM Mac/Universal/$1.dSYM/Contents/Resources/DWARF/$1
-
-  mkdir -p Catalyst/Universal
-  cp -a Catalyst/x64/$1.framework Catalyst/Universal
-  cp -a Catalyst/x64/$1.dSYM Catalyst/Universal
-  lipo -create Catalyst/arm64/$1.framework/$1 Catalyst/x64/$1.framework/$1 -o temp
-  lipo -create Catalyst/arm64/$1.dSYM/Contents/Resources/DWARF/$1 Catalyst/x64/$1.dSYM/Contents/Resources/DWARF/$1 -o temp.dSYM
-  mv temp Catalyst/Universal/$1.framework/Versions/A/$1
-  mv temp.dSYM Catalyst/Universal/$1.dSYM/Contents/Resources/DWARF/$1
-
-  mkdir -p Simulator/Universal
-  cp -a Simulator/x64/$1.framework Simulator/Universal
-  cp -a Simulator/x64/$1.dSYM Simulator/Universal
-  lipo -create Simulator/arm64/$1.framework/$1 Simulator/x64/$1.framework/$1 -o temp
-  lipo -create Simulator/arm64/$1.dSYM/Contents/Resources/DWARF/$1 Simulator/x64/$1.dSYM/Contents/Resources/DWARF/$1 -o temp.dSYM
-  mv temp Simulator/Universal/$1.framework/$1
-  mv temp.dSYM Simulator/Universal/$1.dSYM/Contents/Resources/DWARF/$1
-
-  mkdir -p VisionOSSimulator/Universal
-  cp -a VisionOSSimulator/x64/$1.framework VisionOSSimulator/Universal
-  cp -a VisionOSSimulator/x64/$1.dSYM VisionOSSimulator/Universal
-  lipo -create VisionOSSimulator/arm64/$1.framework/$1 VisionOSSimulator/x64/$1.framework/$1 -o temp
-  lipo -create VisionOSSimulator/arm64/$1.dSYM/Contents/Resources/DWARF/$1 VisionOSSimulator/x64/$1.dSYM/Contents/Resources/DWARF/$1 -o temp.dSYM
-  mv temp VisionOSSimulator/Universal/$1.framework/$1
-  mv temp.dSYM VisionOSSimulator/Universal/$1.dSYM/Contents/Resources/DWARF/$1
-
-  mkdir -p TVOSSimulator/Universal
-  cp -a TVOSSimulator/x64/$1.framework TVOSSimulator/Universal
-  cp -a TVOSSimulator/x64/$1.dSYM TVOSSimulator/Universal
-  lipo -create TVOSSimulator/arm64/$1.framework/$1 TVOSSimulator/x64/$1.framework/$1 -o temp
-  lipo -create TVOSSimulator/arm64/$1.dSYM/Contents/Resources/DWARF/$1 TVOSSimulator/x64/$1.dSYM/Contents/Resources/DWARF/$1 -o temp.dSYM
-  mv temp TVOSSimulator/Universal/$1.framework/$1
-  mv temp.dSYM TVOSSimulator/Universal/$1.dSYM/Contents/Resources/DWARF/$1
-
-  if [ "$1" = "libEGL" ]; then
-    cp PrivacyInfo.xcprivacy iOS/arm64/$1.framework
-    cp PrivacyInfo.xcprivacy VisionOS/arm64/$1.framework
-  fi
-
-  xcodebuild -create-xcframework -framework `pwd`/iOS/arm64/$1.framework \
-                                 -framework `pwd`/VisionOS/arm64/$1.framework \
-                                 -framework `pwd`/VisionOSSimulator/Universal/$1.framework \
-                                 -framework `pwd`/TVOS/arm64/$1.framework \
-                                 -framework `pwd`/TVOSSimulator/Universal/$1.framework \
-                                 -framework `pwd`/Catalyst/Universal/$1.framework \
-                                 -framework `pwd`/Simulator/Universal/$1.framework \
-                                 -framework `pwd`/Mac/Universal/$1.framework \
-                                 -output $1.xcframework
-}
-
-build_xcframwork "libEGL"
-build_xcframwork "libGLESv2"
+  for platform in VisionOSSimulator TVOSSimulator Catalyst Simulator Mac; do
+    universal="$PWD/$platform/Universal"
+    framework="$universal/$name.framework"
+    mkdir -p "$universal"
+    rm -rf "$framework" "$universal/$name.dSYM"
+    cp -a "$platform/x64/$name.framework" "$platform/x64/$name.dSYM" "$universal/"
+    binary="$framework/$name"
+    if [[ $platform == Mac || $platform == Catalyst ]]; then
+      binary="$framework/Versions/A/$name"
+    fi
+    lipo -create "$platform/arm64/$name.framework/$name" \
+      "$platform/x64/$name.framework/$name" -output "$binary"
+    dwarf="$name.dSYM/Contents/Resources/DWARF/$name"
+    lipo -create "$platform/arm64/$dwarf" "$platform/x64/$dwarf" -output "$universal/$dwarf"
+    args+=(-framework "$framework")
+  done
+  xcodebuild -create-xcframework "${args[@]}" -output "$name.xcframework"
+done

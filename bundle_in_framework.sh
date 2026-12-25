@@ -1,6 +1,7 @@
 #!/bin/zsh
 
-cd `dirname $0`
+set -e
+cd "${0:a:h}"
 
 create_framework()
 {
@@ -22,10 +23,10 @@ create_framework()
   cd Versions
   ln -s A Current
   cd ../..
-  echo "Move dsym"
-  mv $1.dylib.dSYM $1.dSYM
-  mv $1.dSYM/Contents/Resources/DWARF/$1.dylib $1.dSYM/Contents/Resources/DWARF/$1
+  ditto "$1.dylib.dSYM" "$1.dSYM"
+  mv "$1.dSYM/Contents/Resources/DWARF/$1.dylib" "$1.dSYM/Contents/Resources/DWARF/$1"
 }
 
-create_framework "libEGL"
-create_framework "libGLESv2"
+for framework in libEGL libGLESv2; do
+  create_framework "$framework"
+done

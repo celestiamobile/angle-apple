@@ -32,7 +32,7 @@ equivalent/conflicting change) and must be fixed by hand, then re-verified.
 ### 1. Find where the tag is pinned and bump it
 
 - `angle-windows/.github/workflows/angle-build.yml`: `ANGLE_COMMIT: chromium/NNNN` (env var consumed by `build.cmd`).
-- `angle-apple/build.sh`: `git checkout chromium/NNNN` (near the top, after cloning ANGLE).
+- `angle-apple/build.sh`: `--branch chromium/NNNN` in the ANGLE clone.
 - `angle-android/build.sh`: `ANGLE_COMMIT=$(git ls-remote ... refs/heads/chromium/NNNN | awk '{print $1}')` (default fallback branch name baked into the script) — also check `publish_maven.sh` for a `chromium/NNNN` URL used in the generated POM license link.
 
 Update all occurrences for the repo(s) in scope.

@@ -30,16 +30,11 @@ jobs:
         run: |
           TO_REPLACE="Xcode.app"
           NEW_STRING="Xcode_${{ inputs.xcode-version }}.app"
-          sed -ie "s#${TO_REPLACE}#${NEW_STRING}#g" *.gn
+          sed -i '' "s#${TO_REPLACE}#${NEW_STRING}#g" ./*.args.gn
 
       - name: Build
         run: |
           xcodebuild -downloadComponent metalToolchain
-          chmod +x build.sh
-          chmod +x bundle_in_framework.sh
-          chmod +x generate_info_plist.sh
-          chmod +x create_egl_headers.sh
-          chmod +x create_glesv2_headers.sh
           ./build.sh ${{ inputs.platform }} ${{ inputs.arch }}
 
       - name: Upload Artifact
@@ -47,4 +42,5 @@ jobs:
         with:
           name: ${{ inputs.platform }}.${{ inputs.arch }}
           path: angle/angle.tar.gz
+          if-no-files-found: error
           retention-days: 30
