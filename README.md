@@ -3,7 +3,6 @@
 `angle.metal-colorspace.patch` adds `EGL_KHR_gl_colorspace`,
 `EGL_EXT_pixel_format_float`, Display P3/linear Display P3, and linear scRGB
 support to the Metal backend. The Apple builds require iOS 16+ / macOS 13+.
-Linear scRGB/EDR is not advertised on tvOS, where the layer EDR API is unavailable.
 
 For HDR, choose an RGBA16F window config using
 `EGL_COLOR_COMPONENT_TYPE_EXT = EGL_COLOR_COMPONENT_TYPE_FLOAT_EXT` and

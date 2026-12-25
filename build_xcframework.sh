@@ -5,15 +5,15 @@ cd "${0:a:h}"
 for name in libEGL libGLESv2; do
   echo "Building XCFramework for $name"
   args=()
-  for platform in iOS VisionOS TVOS; do
+  for platform in iOS VisionOS; do
     framework="$PWD/$platform/arm64/$name.framework"
-    if [[ $name == libEGL && $platform != TVOS ]]; then
+    if [[ $name == libEGL ]]; then
       cp PrivacyInfo.xcprivacy "$framework/"
     fi
     args+=(-framework "$framework")
   done
 
-  for platform in VisionOSSimulator TVOSSimulator Catalyst Simulator Mac; do
+  for platform in VisionOSSimulator Catalyst Simulator Mac; do
     universal="$PWD/$platform/Universal"
     framework="$universal/$name.framework"
     mkdir -p "$universal"

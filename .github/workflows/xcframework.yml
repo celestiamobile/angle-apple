@@ -37,12 +37,6 @@ jobs:
             arch: arm64
           - platform: Catalyst
             arch: x64
-          - platform: TVOS
-            arch: arm64
-          - platform: TVOSSimulator
-            arch: arm64
-          - platform: TVOSSimulator
-            arch: x64
     name: Build ${{ matrix.platform }} (${{ matrix.arch }})
     uses: ./.github/workflows/build-template.yml
     with:
@@ -122,24 +116,6 @@ jobs:
           name: Catalyst.x64
           path: Catalyst.x64
 
-      - name: Download tvOS Artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: TVOS.arm64
-          path: TVOS.arm64
-
-      - name: Download tvOS Simulator (arm64) Artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: TVOSSimulator.arm64
-          path: TVOSSimulator.arm64
-
-      - name: Download tvOS Simulator (x64) Artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: TVOSSimulator.x64
-          path: TVOSSimulator.x64
-
       - name: Build XCFramework
         run: |
           tar -xzvf iOS.arm64/angle.tar.gz
@@ -152,9 +128,6 @@ jobs:
           tar -xzvf Mac.x64/angle.tar.gz
           tar -xzvf Catalyst.arm64/angle.tar.gz
           tar -xzvf Catalyst.x64/angle.tar.gz
-          tar -xzvf TVOS.arm64/angle.tar.gz
-          tar -xzvf TVOSSimulator.arm64/angle.tar.gz
-          tar -xzvf TVOSSimulator.x64/angle.tar.gz
           chmod +x build_xcframework.sh
           cp PrivacyInfo.xcprivacy out/
           cp build_xcframework.sh out/
