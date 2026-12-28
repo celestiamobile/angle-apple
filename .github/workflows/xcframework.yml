@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'Version name for the release (leave empty to skip release)'
+        description: 'Release version prefix, e.g. 1.1 (run number is appended; leave empty to skip release)'
         required: false
         type: string
 
@@ -49,6 +49,8 @@ jobs:
     needs: build-all
     runs-on: xcode-27
     timeout-minutes: 120
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -151,12 +153,56 @@ jobs:
           path: libGLESv2.xcframework.zip
           retention-days: 30
 
+      - name: Update Swift Package
+        if: inputs.version_name != ''
+        id: package
+        env:
+          RELEASE_VERSION: ${{ inputs.version_name }}.${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit("Release version must be major.minor.run-number")
+          manifest = Path("Package.swift")
+          contents = manifest.read_text()
+          for name in ("libEGL", "libGLESv2"):
+              checksum = subprocess.check_output(
+                  ["swift", "package", "compute-checksum", f"{name}.xcframework.zip"],
+                  text=True,
+              ).strip()
+              url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{version}/{name}.xcframework.zip"
+              pattern = rf'(url: ")[^"]+/{name}\.xcframework\.zip(",\s+checksum: ")[^"]+(")'
+              contents, count = re.subn(
+                  pattern,
+                  lambda match: match[1] + url + match[2] + checksum + match[3],
+                  contents,
+              )
+              if count != 1:
+                  raise SystemExit(f"Expected one binary target for {name}")
+          manifest.write_text(contents)
+          PY
+          swift package dump-package > /dev/null
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Package.swift
+          git commit -m "Update ANGLE Swift package to $RELEASE_VERSION [skip ci]"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+          git tag -a "$RELEASE_VERSION" -m "ANGLE $RELEASE_VERSION"
+          git push origin "refs/tags/$RELEASE_VERSION"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Create Release
         if: inputs.version_name != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.version_name }}.${{ github.run_number }}
           name: ${{ inputs.version_name }}.${{ github.run_number }}
+          target_commitish: ${{ steps.package.outputs.commit }}
           files: |
             libEGL.xcframework.zip
             libGLESv2.xcframework.zip

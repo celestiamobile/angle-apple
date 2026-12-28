@@ -18,6 +18,12 @@ The package downloads prebuilt binaries; it does not build ANGLE from source.
 Swift package support starts with tag `1.1.57`, using the binaries from release
 `1.1.56`.
 
+When the XCFramework workflow is run with a release version prefix, it appends
+the workflow run number, updates `Package.swift` with the generated archives'
+URLs and checksums, and commits the manifest before tagging the release.
+The manifest commit includes `[skip ci]` to avoid another build.
+Runs without a release version do not update the package or create a release.
+
 ## Metal EGL colorspaces and HDR
 
 `angle.metal-colorspace.patch` adds `EGL_KHR_gl_colorspace`,
