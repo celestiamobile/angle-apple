@@ -1,3 +1,23 @@
+## Swift Package
+
+This package provides the `ANGLE` library product, containing the `libEGL` and
+`libGLESv2` XCFrameworks for Apple platforms. Add the package and product to your
+manifest:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/celestiamobile/angle-apple", from: "1.1.57"),
+],
+// In your target:
+dependencies: [
+    .product(name: "ANGLE", package: "angle-apple"),
+],
+```
+
+The package downloads prebuilt binaries; it does not build ANGLE from source.
+Swift package support starts with tag `1.1.57`, using the binaries from release
+`1.1.56`.
+
 ## Metal EGL colorspaces and HDR
 
 `angle.metal-colorspace.patch` adds `EGL_KHR_gl_colorspace`,
