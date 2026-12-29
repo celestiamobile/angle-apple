@@ -7,6 +7,10 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
     inputs:
+      local_mac:
+        description: 'Use the self-hosted Mac for a trusted main build'
+        type: boolean
+        default: false
       version_name:
         description: 'Release version prefix, e.g. 1.1 (run number is appended; leave empty to skip release)'
         required: false
@@ -42,12 +46,15 @@ jobs:
     with:
       platform: ${{ matrix.platform }}
       arch: ${{ matrix.arch }}
-      xcode-version: ${{ vars.XCODE_VERSION }}
+      local_mac: ${{ inputs.local_mac || false }}
+      xcode-version: &xcode_version ${{ inputs.local_mac && github.ref == 'refs/heads/main' && (vars.LOCAL_XCODE_VERSION || '27.3') || vars.XCODE_VERSION }}
 
   generate-xcframework:
     name: Generate XCFramework
     needs: build-all
-    runs-on: xcode-27
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.local_mac && 'local-xcode-27' || 'xcode-27' }}
+    env:
+      XCODE_VERSION: *xcode_version
     timeout-minutes: 120
     permissions:
       contents: write
@@ -56,7 +63,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Xcode
-        run: sudo xcode-select -s /Applications/Xcode_${{ vars.XCODE_VERSION }}.app
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" >> "$GITHUB_ENV"
 
       - name: Download iOS Artifact
         uses: actions/download-artifact@v4

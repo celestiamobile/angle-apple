@@ -24,6 +24,11 @@ URLs and checksums, and commits the manifest before tagging the release.
 The manifest commit includes `[skip ci]` to avoid another build.
 Runs without a release version do not update the package or create a release.
 
+For a manual XCFramework run on `main`, select `local_mac` to build and
+package on a `local-xcode-27` runner. It uses `/Applications/Xcode_27.3.app`
+by default; set `LOCAL_XCODE_VERSION` to select another installed version.
+Hosted builds continue to use `XCODE_VERSION`.
+
 ## Metal EGL colorspaces and HDR
 
 `angle.metal-colorspace.patch` adds `EGL_KHR_gl_colorspace`,
