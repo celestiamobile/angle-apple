@@ -6,8 +6,8 @@ index 098cb50..77898d1 100644
  
  // Version number for shader translation API.
  // It is incremented every time the API changes.
--#define ANGLE_SH_VERSION 440
-+#define ANGLE_SH_VERSION 441
+-#define ANGLE_SH_VERSION 441
++#define ANGLE_SH_VERSION 442
  
  enum ShShaderSpec
  {
