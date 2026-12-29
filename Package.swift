@@ -20,13 +20,13 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "libGLESv2",
-            url: "https://github.com/celestiamobile/angle-apple/releases/download/1.1.56/libGLESv2.xcframework.zip",
-            checksum: "1faa65ebecc96eeff0594d338b21e32d989d2134a5ebcca7eac5b4c8820ad5cc"
+            url: "https://github.com/celestiamobile/angle-apple/releases/download/1.1.66/libGLESv2.xcframework.zip",
+            checksum: "ce9f2562990b15e47d9bebb65044459bb2dda80e786b224dd7df03bd345681da"
         ),
         .binaryTarget(
             name: "libEGL",
-            url: "https://github.com/celestiamobile/angle-apple/releases/download/1.1.56/libEGL.xcframework.zip",
-            checksum: "886b0b76fea486f403f5122da0b1f95415d5d900ac16bfee38819501c3fbb95f"
+            url: "https://github.com/celestiamobile/angle-apple/releases/download/1.1.66/libEGL.xcframework.zip",
+            checksum: "9c94a1f26be10c699ec3425c7500f5b3ac341e33a1e050e41ba7e2753ebbdf24"
         ),
     ]
 )
